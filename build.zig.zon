@@ -1,0 +1,16 @@
+.{
+    .name = .earley,
+    .version = "0.1.0",
+    .fingerprint = 0xfc016d9e3050fc0a,
+    .minimum_zig_version = "0.15.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "test",
+        "examples",
+        "LICENSE",
+        "README.md",
+    },
+}
