@@ -127,7 +127,7 @@ pub const EarleyItem = packed struct(u64) {
 /// ### Lifecycle
 ///
 /// ```zig
-/// var chart = Chart.init(allocator);
+/// var chart = Chart.ineItem(allocator);
 /// defer chart.deinit();
 ///
 /// try chart.openSet();                         // open set 0
@@ -180,7 +180,7 @@ pub const Chart = struct {
 
     // ── Lifecycle ──────────────────────────────────────────────────────────
 
-    pub fn init(allocator: Allocator) Self {
+    pub fn ineItem(allocator: Allocator) Self {
         return .{
             .items        = .{},
             .set_starts   = .{},
@@ -302,7 +302,7 @@ pub const Chart = struct {
 const testing = std.testing;
 
 // Convenience constructor — avoids repeating field names in every test.
-fn it(rule: u16, dot: u8, origin: u32) EarleyItem {
+fn eItem(rule: u16, dot: u8, origin: u32) EarleyItem {
     return .{ .rule_idx = rule, .dot = dot, .origin = origin };
 }
 
@@ -313,7 +313,7 @@ test "EarleyItem: packed into exactly 8 bytes" {
 }
 
 test "EarleyItem: field round-trip" {
-    const item = it(42, 3, 100_000);
+    const item = eItem(42, 3, 100_000);
     try testing.expectEqual(@as(u16, 42), item.rule_idx);
     try testing.expectEqual(@as(u8, 3), item.dot);
     try testing.expectEqual(@as(u32, 100_000), item.origin);
@@ -321,9 +321,9 @@ test "EarleyItem: field round-trip" {
 }
 
 test "EarleyItem: eql and bits" {
-    const a = it(1, 2, 3);
-    const b = it(1, 2, 3);
-    const c = it(1, 2, 4); // differs only in origin
+    const a = eItem(1, 2, 3);
+    const b = eItem(1, 2, 3);
+    const c = eItem(1, 2, 4); // differs only in origin
 
     try testing.expect(a.eql(b));
     try testing.expect(!a.eql(c));
@@ -334,29 +334,29 @@ test "EarleyItem: eql and bits" {
 // ── Test 2: basic add and retrieval ──────────────────────────────────────────
 
 test "Chart: addToCurrentSet and getSet" {
-    var chart = Chart.init(testing.allocator);
+    var chart = Chart.ineItem(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
-    _ = try chart.addToCurrentSet(it(0, 0, 0));
-    _ = try chart.addToCurrentSet(it(1, 0, 0));
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0));
+    _ = try chart.addToCurrentSet(eItem(1, 0, 0));
 
     const s0 = chart.getSet(0);
     try testing.expectEqual(@as(usize, 2), s0.len);
-    try testing.expect(s0[0].eql(it(0, 0, 0)));
-    try testing.expect(s0[1].eql(it(1, 0, 0)));
+    try testing.expect(s0[0].eql(eItem(0, 0, 0)));
+    try testing.expect(s0[1].eql(eItem(1, 0, 0)));
 }
 
 // ── Test 3: deduplication within a set ───────────────────────────────────────
 
 test "Chart: duplicate items in one set are rejected" {
-    var chart = Chart.init(testing.allocator);
+    var chart = Chart.ineItem(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet();
-    const r1 = try chart.addToCurrentSet(it(0, 0, 0));
-    const r2 = try chart.addToCurrentSet(it(0, 0, 0)); // exact duplicate
-    const r3 = try chart.addToCurrentSet(it(0, 1, 0)); // different dot — not a dup
+    const r1 = try chart.addToCurrentSet(eItem(0, 0, 0));
+    const r2 = try chart.addToCurrentSet(eItem(0, 0, 0)); // exact duplicate
+    const r3 = try chart.addToCurrentSet(eItem(0, 1, 0)); // different dot — not a dup
 
     try testing.expect(r1);  // new
     try testing.expect(!r2); // duplicate — rejected
@@ -371,36 +371,36 @@ test "Chart: items added mid-walk are visible to the same loop" {
     // This is the core property the Earley algorithm depends on.
     // Predict/Complete add new items while we are already iterating the set.
     // The index-based loop must see those items on subsequent iterations.
-    var chart = Chart.init(testing.allocator);
+    var chart = Chart.ineItem(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet();
-    _ = try chart.addToCurrentSet(it(0, 0, 0)); // seed item
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0)); // seed item
 
     var idx: usize = 0;
     while (idx < chart.getSet(0).len) : (idx += 1) {
         // Simulate: processing item 0 triggers a predict that adds item 1.
-        if (idx == 0) _ = try chart.addToCurrentSet(it(1, 0, 0));
+        if (idx == 0) _ = try chart.addToCurrentSet(eItem(1, 0, 0));
         // Simulate: processing item 1 triggers a predict that adds item 2.
-        if (idx == 1) _ = try chart.addToCurrentSet(it(2, 0, 0));
+        if (idx == 1) _ = try chart.addToCurrentSet(eItem(2, 0, 0));
     }
 
     try testing.expectEqual(@as(usize, 3), chart.getSet(0).len);
-    try testing.expect(chart.getSet(0)[2].eql(it(2, 0, 0)));
+    try testing.expect(chart.getSet(0)[2].eql(eItem(2, 0, 0)));
 }
 
 // ── Test 5: next-set staging and flushing ────────────────────────────────────
 
 test "Chart: addToNextSet items appear in the next set after openSet" {
-    var chart = Chart.init(testing.allocator);
+    var chart = Chart.ineItem(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
-    _ = try chart.addToCurrentSet(it(0, 0, 0));
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0));
 
     // Scan produces one item for set 1.
-    const s1 = try chart.addToNextSet(it(0, 1, 0));
-    const s2 = try chart.addToNextSet(it(0, 1, 0)); // duplicate — rejected
+    const s1 = try chart.addToNextSet(eItem(0, 1, 0));
+    const s2 = try chart.addToNextSet(eItem(0, 1, 0)); // duplicate — rejected
     try testing.expect(s1);
     try testing.expect(!s2);
 
@@ -409,7 +409,7 @@ test "Chart: addToNextSet items appear in the next set after openSet" {
     try testing.expectEqual(@as(usize, 2), chart.setCount());
     try testing.expectEqual(@as(usize, 1), chart.getSet(0).len);
     try testing.expectEqual(@as(usize, 1), chart.getSet(1).len);
-    try testing.expect(chart.getSet(1)[0].eql(it(0, 1, 0)));
+    try testing.expect(chart.getSet(1)[0].eql(eItem(0, 1, 0)));
 }
 
 // ── Test 6: scanned items block predict/complete duplicates ───────────────────
@@ -419,15 +419,15 @@ test "Chart: Scan-staged items are already in current_hash after openSet" {
     // openSet() the Predictor also tries to add X, the add must be a no-op.
     // This matters for Aycock-Horspool spontaneous completion: the predictor
     // and the scanner can independently produce the same item.
-    var chart = Chart.init(testing.allocator);
+    var chart = Chart.ineItem(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
-    _ = try chart.addToNextSet(it(5, 0, 0)); // staged by Scan
+    _ = try chart.addToNextSet(eItem(5, 0, 0)); // staged by Scan
 
-    try chart.openSet(); // set 1: flushes it(5,0,0)
+    try chart.openSet(); // set 1: flushes eItem(5,0,0)
 
-    const added = try chart.addToCurrentSet(it(5, 0, 0)); // Predict tries same item
+    const added = try chart.addToCurrentSet(eItem(5, 0, 0)); // Predict tries same item
     try testing.expect(!added); // already there — rejected
     try testing.expectEqual(@as(usize, 1), chart.getSet(1).len);
 }
@@ -435,16 +435,16 @@ test "Chart: Scan-staged items are already in current_hash after openSet" {
 // ── Test 7: completed sets are sealed ────────────────────────────────────────
 
 test "Chart: past set slices are stable after openSet" {
-    var chart = Chart.init(testing.allocator);
+    var chart = Chart.ineItem(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
-    _ = try chart.addToCurrentSet(it(0, 0, 0));
-    _ = try chart.addToCurrentSet(it(1, 0, 0));
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0));
+    _ = try chart.addToCurrentSet(eItem(1, 0, 0));
     const snapshot_len = chart.getSet(0).len;
 
     try chart.openSet(); // set 1
-    _ = try chart.addToCurrentSet(it(2, 0, 1));
+    _ = try chart.addToCurrentSet(eItem(2, 0, 1));
 
     // Set 0's slice is unchanged.
     try testing.expectEqual(snapshot_len, chart.getSet(0).len);
@@ -452,5 +452,5 @@ test "Chart: past set slices are stable after openSet" {
 
     // Set 1 has its own item.
     try testing.expectEqual(@as(usize, 1), chart.getSet(1).len);
-    try testing.expect(chart.getSet(1)[0].eql(it(2, 0, 1)));
+    try testing.expect(chart.getSet(1)[0].eql(eItem(2, 0, 1)));
 }
