@@ -68,11 +68,6 @@ const NO_LINK = @import("Chart.zig").NO_LINK;
 const noLink = @import("Chart.zig").noLink;
 const ParseResult = @import("ParseResult.zig").ParseResult;
 
-/// Per-set Leo memo: maps nonterminal index → representative (transitive) item.
-///
-/// Only used by `Parser.recognize`; `Parser.parse` does not touch this type.
-const LeoMap = std.AutoHashMapUnmanaged(u16, EarleyItem);
-
 // ── ParseOutcome ──────────────────────────────────────────────────────────────
 
 /// The result of a single `Parser.parse` call.
@@ -267,18 +262,18 @@ pub fn Parser(comptime Token: type) type {
             var chart = Chart.init(self.allocator);
             defer chart.deinit();
 
-            // Leo table: one LeoMap per Earley set, grown alongside chart sets.
-            var leo = std.ArrayListUnmanaged(LeoMap){};
-            defer {
-                for (leo.items) |*m| m.deinit(self.allocator);
-                leo.deinit(self.allocator);
-            }
+            // Leo table: flat array, layout leo_buf[set * nt_count + nt].
+            // One ?EarleyItem slot per (set, nonterminal) pair; null = no memo.
+            // Avoids one hash-map allocation per Earley set; indexed in O(1).
+            const nt_count: u16 = self.grammar.ntCount();
+            var leo_buf = std.ArrayListUnmanaged(?EarleyItem){};
+            defer leo_buf.deinit(self.allocator);
 
             const n: u32 = @intCast(tokens.len);
 
             // ── Seed set 0 ─────────────────────────────────────────────────
             try chart.openSet();
-            try leo.append(self.allocator, .{});
+            try leo_buf.appendNTimes(self.allocator, null, nt_count);
             for (self.grammar.rulesFor(self.grammar.start)) |rule_idx| {
                 _ = try chart.addToCurrentSet(.{
                     .rule_idx = @intCast(rule_idx),
@@ -302,16 +297,16 @@ pub fn Parser(comptime Token: type) type {
                             try self.predict(item, s, @intCast(sym.index), idx, &chart);
                         }
                     } else {
-                        try self.leoComplete(item, s, idx, &chart, leo.items);
+                        try self.leoComplete(item, s, idx, &chart, leo_buf.items, nt_count);
                     }
                 }
 
                 // Build Leo memos after the set is fully closed.
-                try self.buildLeoMemos(s, &chart, &leo);
+                try self.buildLeoMemos(s, &chart, &leo_buf, nt_count);
 
                 if (s >= n) break;
                 try chart.openSet();
-                try leo.append(self.allocator, .{});
+                try leo_buf.appendNTimes(self.allocator, null, nt_count);
                 s += 1;
             }
 
@@ -476,19 +471,22 @@ pub fn Parser(comptime Token: type) type {
         /// is added to the current set directly and the method returns — O(1).
         /// Otherwise the full origin-set scan runs as usual.
         fn leoComplete(
-            self:  Self,
-            item:  EarleyItem,
-            s:     u32,
-            idx:   usize,
-            chart: *Chart,
-            leo:   []const LeoMap,
+            self:     Self,
+            item:     EarleyItem,
+            s:        u32,
+            idx:      usize,
+            chart:    *Chart,
+            leo_buf:  []const ?EarleyItem,
+            nt_count: u16,
         ) !void {
             const a = self.grammar.rules[item.rule_idx].lhs;
             const j = item.origin;
 
             // Leo shortcut: Λ(a, j) defined → add representative directly.
-            if (j < leo.len) {
-                if (leo[j].get(a)) |top| {
+            // Index into flat layout: leo_buf[j * nt_count + a].
+            const slot = @as(usize, j) * nt_count + a;
+            if (slot < leo_buf.len) {
+                if (leo_buf[slot]) |top| {
                     _ = try chart.addToCurrentSet(top, .{
                         .kind     = .complete,
                         .pred_abs = NO_LINK, // chain bypassed; no single predecessor
@@ -534,10 +532,11 @@ pub fn Parser(comptime Token: type) type {
         /// Two or more triggers for the same A mean the position is ambiguous
         /// for A and Leo cannot safely shortcut it.
         fn buildLeoMemos(
-            self:  Self,
-            s:     u32,
-            chart: *const Chart,
-            leo:   *std.ArrayListUnmanaged(LeoMap),
+            self:     Self,
+            s:        u32,
+            chart:    *const Chart,
+            leo_buf:  *std.ArrayListUnmanaged(?EarleyItem),
+            nt_count: u16,
         ) !void {
             const set = chart.getSet(s);
 
@@ -580,12 +579,13 @@ pub fn Parser(comptime Token: type) type {
                 };
 
                 // Λ(a, s) = Λ(b, k) if defined, else direct.
-                const top: EarleyItem = if (k < leo.items.len)
-                    leo.items[k].get(b) orelse direct
+                const kslot = @as(usize, k) * nt_count + b;
+                const top: EarleyItem = if (kslot < leo_buf.items.len)
+                    leo_buf.items[kslot] orelse direct
                 else
                     direct;
 
-                try leo.items[s].put(self.allocator, a, top);
+                leo_buf.items[@as(usize, s) * nt_count + a] = top;
             }
         }
     };
