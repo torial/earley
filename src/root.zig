@@ -57,6 +57,9 @@ pub const Rule = @import("Grammar.zig").Rule;
 pub const Nullable = @import("Nullable.zig").Nullable;
 pub const computeNullable = @import("Nullable.zig").compute;
 
+pub const Chart = @import("Chart.zig").Chart;
+pub const EarleyItem = @import("Chart.zig").EarleyItem;
+
 // Re-export limits for users who want to validate at comptime.
 pub const max_nonterminals = @import("Grammar.zig").max_nonterminals;
 pub const max_rules = @import("Grammar.zig").max_rules;
@@ -72,7 +75,7 @@ pub const max_rhs_len = @import("Grammar.zig").max_rhs_len;
 comptime {
     _ = @import("Grammar.zig");
     _ = @import("Nullable.zig");
+    _ = @import("Chart.zig");
     // Add more as they are implemented:
-    // _ = @import("Chart.zig");
     // _ = @import("Parser.zig");
 }
