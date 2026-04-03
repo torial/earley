@@ -54,6 +54,9 @@ pub const GrammarBuilder = @import("Grammar.zig").GrammarBuilder;
 pub const Symbol = @import("Grammar.zig").Symbol;
 pub const Rule = @import("Grammar.zig").Rule;
 
+pub const Nullable = @import("Nullable.zig").Nullable;
+pub const computeNullable = @import("Nullable.zig").compute;
+
 // Re-export limits for users who want to validate at comptime.
 pub const max_nonterminals = @import("Grammar.zig").max_nonterminals;
 pub const max_rules = @import("Grammar.zig").max_rules;
@@ -68,8 +71,8 @@ pub const max_rhs_len = @import("Grammar.zig").max_rhs_len;
 // Pull in tests from all modules so `zig build test` finds them all.
 comptime {
     _ = @import("Grammar.zig");
+    _ = @import("Nullable.zig");
     // Add more as they are implemented:
-    // _ = @import("Nullable.zig");
     // _ = @import("Chart.zig");
     // _ = @import("Parser.zig");
 }
