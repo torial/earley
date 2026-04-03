@@ -9,62 +9,35 @@
 //!              (0 = nothing yet; rhs_len = complete match)
 //!   - **origin**: the input position at which this match attempt began
 //!
-//! Example — rule `Expr → Expr '+' Term` starting at position 2:
-//!
-//! ```
-//!   dot=0  [Expr → • Expr '+' Term,  2]   starting to match
-//!   dot=2  [Expr → Expr '+' • Term,  2]   matched Expr and '+'
-//!   dot=3  [Expr → Expr '+' Term •,  2]   complete match from position 2
-//! ```
-//!
-//! The three operations that fill the chart are:
-//!
-//!   - **Predict**: when the dot is before a nonterminal B, add a fresh
-//!     item for every rule `B → •…` at the current position.
-//!   - **Scan**: when the dot is before a terminal and the next input token
-//!     matches, advance the dot and stage the item for the *next* set.
-//!   - **Complete**: when the dot is at the end (full match), find every
-//!     item in the origin set that was waiting for this nonterminal, advance
-//!     their dots, and add them to the current set.
-//!
-//! ## Chart structure
-//!
-//! The chart is a sequence of **Earley sets** — one per input position
-//! (0 through n inclusive for input of length n).  Set `i` holds every
-//! hypothesis that is live at input position `i`.
-//!
 //! ## Storage layout (flat / CSR)
 //!
 //! All items from all sets live in a single flat `items` array.  Each set
 //! is the contiguous slice `items[set_starts[i] .. set_starts[i+1]]`.
-//! This is the same "Compressed Sparse Row" layout used by `Grammar` for
-//! its rules-by-nonterminal index: one allocation, cache-friendly random
-//! access, O(1) slice for any set.
 //!
 //! ## Deduplication
 //!
-//! Within each set, items must be unique.  Without deduplication the
-//! predictor loops forever on nullable or left-recursive grammars (it
-//! keeps re-adding the same items, which trigger more predictions, ad
-//! infinitum).
+//! Within each set, items must be unique.  A hash map keyed on the raw
+//! 64-bit item bit-pattern rejects duplicates in O(1).  The hash map
+//! value is the item's absolute index in `items`, which is needed to
+//! attach additional Earley links to already-present items.
 //!
-//! A hash map keyed on the raw 64-bit item bit-pattern rejects duplicates
-//! in O(1).  The hash map for the current set is kept live during
-//! construction; the next set has a separate staging hash map.
+//! ## Earley links
+//!
+//! Every item addition records *why* the item was added — which earlier
+//! items caused it.  This information is needed by `Sppf` to reconstruct
+//! parse trees.
+//!
+//! One item can have *multiple* links (in an ambiguous grammar the same
+//! item may be reachable via different derivations).  Links are stored in
+//! a flat `link_pool` array; each item has a singly-linked list of links
+//! rooted at `item_link_head[abs_idx]`.
 //!
 //! ## Work-list semantics
 //!
 //! Predict and Complete add items to the *current* set while the parser is
 //! already iterating over it.  Because items are appended to the same flat
 //! array, an index-based loop automatically picks them up with no separate
-//! queue:
-//!
-//! ```zig
-//! var idx: usize = 0;
-//! while (idx < chart.getSet(s).len) : (idx += 1) {
-//!     processItem(chart.getSet(s)[idx]); // predict/complete extend the slice
-//! }
-//! ```
+//! queue.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -73,77 +46,93 @@ const Allocator = std.mem.Allocator;
 
 /// One Earley item: the `(rule_idx, dot, origin)` triple.
 ///
-/// Packed into a `u64` so that:
-///   - equality is a single integer compare
-///   - the raw bits serve directly as a hash-map key
-///   - arrays of items are dense with no internal padding waste
-///
-/// Field layout within the backing `u64` (Zig packed-struct, LSB first):
-///
-/// ```
-///  bits 31..0   bits 47..32   bits 55..48   bits 63..56
-///  ──────────   ───────────   ───────────   ───────────
-///  origin u32   rule_idx u16  dot u8        _pad u8 (0)
-/// ```
+/// Packed into `u64` so equality is one integer compare and the value
+/// serves directly as a hash-map key.
 pub const EarleyItem = packed struct(u64) {
     /// Input position at which this item's rule match began.
     origin: u32,
-
     /// Index into `grammar.rules`.
     rule_idx: u16,
-
-    /// Number of RHS symbols already matched (the dot position).
-    /// Ranges from 0 (dot before the first symbol) to `rule.rhs_len`
-    /// (dot past the last symbol — item is complete).
+    /// Number of RHS symbols already matched.  Ranges 0 .. `rule.rhs_len`.
     dot: u8,
-
-    /// Reserved padding; always zero.
-    ///
-    /// Holding `_pad` at zero ensures `@bitCast(item)` is a stable,
-    /// well-defined u64 hash key even if the struct is constructed via
-    /// partial initialisation.  Never set this to a non-zero value.
+    /// Reserved; always zero.  Stabilises the u64 hash key.
     _pad: u8 = 0,
 
-    /// True iff every field is equal (padding is always zero and does not
-    /// affect the result).
     pub fn eql(a: EarleyItem, b: EarleyItem) bool {
         return a.bits() == b.bits();
     }
 
-    /// The raw 64-bit representation.  Used as the hash-map key so that
-    /// hashing is a single integer operation with no per-field dispatch.
     pub fn bits(self: EarleyItem) u64 {
         return @as(u64, @bitCast(self));
     }
 };
 
+// ── EarleyLink ────────────────────────────────────────────────────────────────
+
+/// Why an Earley item was added to the chart.
+///
+/// Used by `Sppf` to walk backward through derivations and reconstruct
+/// parse trees.
+pub const LinkKind = enum(u8) {
+    /// Seed or predict item (dot = 0): no predecessor, no SPPF contribution.
+    none,
+    /// Advanced by scanning a terminal from the previous set.
+    scan,
+    /// Advanced because a nonterminal completed (Complete operation).
+    complete,
+    /// Advanced by Aycock-Horspool spontaneous completion of a nullable nt.
+    ah_nullable,
+};
+
+/// A single reason why an item was added.
+///
+/// Items may have more than one link (in ambiguous grammars); links form a
+/// singly-linked list via `next` (index into `Chart.link_pool`;
+/// `NO_LINK` = end of list).
+pub const EarleyLink = struct {
+    kind: LinkKind,
+
+    /// Absolute index (in `Chart.items`) of the item that was the
+    /// "left context" — i.e. the predecessor item with dot one less.
+    /// `NO_LINK` for `.none` seeds.
+    pred_abs: u32,
+
+    /// Meaning depends on `kind`:
+    ///
+    ///   - `.complete`:    absolute index of the completing item `[A→γ•,k]`
+    ///   - `.ah_nullable`: the nullable nonterminal index (cast from u32)
+    ///   - `.scan`, `.none`: unused (`NO_LINK`)
+    comp_abs: u32,
+
+    /// Index of the next link for the same item, or `NO_LINK`.
+    next: u32,
+};
+
+/// Sentinel value meaning "no link" or "end of list".
+pub const NO_LINK: u32 = std.math.maxInt(u32);
+
+/// Convenience constructor for a link-less item add (seeds and predicted items).
+pub fn noLink() EarleyLink {
+    return .{ .kind = .none, .pred_abs = NO_LINK, .comp_abs = NO_LINK, .next = NO_LINK };
+}
+
+// ── EarleyLinkIter ────────────────────────────────────────────────────────────
+
+/// Iterator over all links for one item.
+pub const EarleyLinkIter = struct {
+    pool:    []const EarleyLink,
+    current: u32,
+
+    pub fn next(self: *EarleyLinkIter) ?EarleyLink {
+        if (self.current == NO_LINK) return null;
+        const link = self.pool[self.current];
+        self.current = link.next;
+        return link;
+    }
+};
+
 // ── Chart ─────────────────────────────────────────────────────────────────────
 
-/// The Earley chart: all sets and items for one parse run.
-///
-/// This is an internal structure consumed by `Parser`.  Users of the
-/// library interact with `ParseResult` and `Sppf`, not `Chart` directly.
-///
-/// ### Lifecycle
-///
-/// ```zig
-/// var chart = Chart.init(allocator);
-/// defer chart.deinit();
-///
-/// try chart.openSet();                         // open set 0
-/// _ = try chart.addToCurrentSet(seed_item);
-/// // ... predict / complete loop on set 0 ...
-/// // ... scan items into next set ...
-///
-/// try chart.openSet();                         // open set 1
-/// // ... and so on for each input token ...
-/// ```
-///
-/// ### Invariants
-///
-/// - `openSet()` must be called before the first `addToCurrentSet`.
-/// - Within one set, every `EarleyItem` is unique (enforced by dedup).
-/// - Past sets (`getSet(i)` for i < current) are read-only and stable.
 pub const Chart = struct {
     const Self = @This();
 
@@ -152,29 +141,30 @@ pub const Chart = struct {
     /// All Earley items, all sets, packed end-to-end.
     items: std.ArrayListUnmanaged(EarleyItem),
 
-    /// `set_starts.items[i]` is the index of the first item of set `i`
-    /// within `items`.  Length equals the number of sets opened so far.
+    /// `set_starts.items[i]` = index of the first item of set `i`.
     set_starts: std.ArrayListUnmanaged(u32),
+
+    // ── Link storage ───────────────────────────────────────────────────────
+
+    /// All Earley links, all items.  Each link may chain to another via `next`.
+    link_pool: std.ArrayListUnmanaged(EarleyLink),
+
+    /// `item_link_head.items[abs_idx]` = index in `link_pool` of the first
+    /// link for the item at absolute position `abs_idx` in `items`.
+    item_link_head: std.ArrayListUnmanaged(u32),
 
     // ── Active-set deduplication ───────────────────────────────────────────
 
-    /// Hash set for the current (active) set.
-    ///
-    /// Key: `EarleyItem.bits()`.  Cleared and re-seeded on each `openSet()`.
-    /// After `openSet()` it already contains every item that Scan staged
-    /// from the previous set, so Predict/Complete cannot re-add them.
-    current_hash: std.AutoHashMapUnmanaged(u64, void),
+    /// Key: item bits.  Value: absolute index in `items`.
+    current_hash: std.AutoHashMapUnmanaged(u64, u32),
 
     // ── Next-set staging area (filled by Scan) ─────────────────────────────
 
-    /// Items staged for the *next* set by Scan.
-    ///
-    /// These are held here until `openSet()` is called, at which point they
-    /// are flushed into `items` and `current_hash` in one batch.
     next_items: std.ArrayListUnmanaged(EarleyItem),
-
-    /// Deduplication set for `next_items`.
-    next_hash: std.AutoHashMapUnmanaged(u64, void),
+    /// Per-next-item link heads (parallel to `next_items`).
+    next_item_link_head: std.ArrayListUnmanaged(u32),
+    /// Key: item bits.  Value: index in `next_items`.
+    next_hash: std.AutoHashMapUnmanaged(u64, u32),
 
     allocator: Allocator,
 
@@ -182,20 +172,26 @@ pub const Chart = struct {
 
     pub fn init(allocator: Allocator) Self {
         return .{
-            .items        = .{},
-            .set_starts   = .{},
-            .current_hash = .{},
-            .next_items   = .{},
-            .next_hash    = .{},
-            .allocator    = allocator,
+            .items               = .{},
+            .set_starts          = .{},
+            .link_pool           = .{},
+            .item_link_head      = .{},
+            .current_hash        = .{},
+            .next_items          = .{},
+            .next_item_link_head = .{},
+            .next_hash           = .{},
+            .allocator           = allocator,
         };
     }
 
     pub fn deinit(self: *Self) void {
         self.items.deinit(self.allocator);
         self.set_starts.deinit(self.allocator);
+        self.link_pool.deinit(self.allocator);
+        self.item_link_head.deinit(self.allocator);
         self.current_hash.deinit(self.allocator);
         self.next_items.deinit(self.allocator);
+        self.next_item_link_head.deinit(self.allocator);
         self.next_hash.deinit(self.allocator);
     }
 
@@ -203,60 +199,82 @@ pub const Chart = struct {
 
     /// Open the next Earley set.
     ///
-    /// On the first call this opens set 0 (no staged items to flush).
-    /// On every subsequent call it:
-    ///
-    /// 1. Records `items.len` as the start of the new set in `set_starts`.
-    /// 2. Flushes items staged by Scan (`next_items`) into the flat `items`
-    ///    buffer.  These form the initial contents of the new set.
-    /// 3. Seeds `current_hash` from the flushed items so that any item
-    ///    already placed here by Scan is considered "already present" when
-    ///    Predict/Complete try to add it later.
-    /// 4. Clears the next-set staging area for the *following* set.
-    ///
-    /// After this call, `getSet(setCount() - 1)` returns a live slice that
-    /// grows as items are added with `addToCurrentSet`.
+    /// Flushes staged next-set items (from Scan) into the flat buffer,
+    /// rebuilds `current_hash` with their absolute indices, and clears the
+    /// staging area.
     pub fn openSet(self: *Self) !void {
         const start: u32 = @intCast(self.items.items.len);
         try self.set_starts.append(self.allocator, start);
 
         self.current_hash.clearRetainingCapacity();
-        for (self.next_items.items) |item| {
-            try self.items.append(self.allocator, item);
-            try self.current_hash.put(self.allocator, item.bits(), {});
+        for (self.next_items.items, 0..) |nitem, ni| {
+            const abs_idx: u32 = @intCast(self.items.items.len);
+            try self.items.append(self.allocator, nitem);
+            try self.item_link_head.append(self.allocator, self.next_item_link_head.items[ni]);
+            try self.current_hash.put(self.allocator, nitem.bits(), abs_idx);
         }
         self.next_items.clearRetainingCapacity();
+        self.next_item_link_head.clearRetainingCapacity();
         self.next_hash.clearRetainingCapacity();
     }
 
     // ── Item insertion ─────────────────────────────────────────────────────
 
-    /// Add `item` to the current set (used by Predict and Complete).
+    /// Add `item` to the current set, recording `link` as the reason.
     ///
-    /// Returns `true` if the item was new and was appended to the set.
-    /// Returns `false` if the item was already present; the call is a no-op.
+    /// If `item` is new: appends it and returns `true`.
+    /// If `item` already exists: prepends `link` to its existing link list
+    /// (recording the additional derivation) and returns `false`.
     ///
-    /// Because items are appended to the same `items` array that `getSet`
-    /// returns a slice into, newly added items are immediately visible to
-    /// an in-progress work-list loop without any extra bookkeeping.
-    pub fn addToCurrentSet(self: *Self, item: EarleyItem) !bool {
+    /// Callers always record a link regardless of whether the item is new,
+    /// which is what allows `Sppf` to discover all derivations.
+    pub fn addToCurrentSet(self: *Self, item: EarleyItem, link: EarleyLink) !bool {
         const r = try self.current_hash.getOrPut(self.allocator, item.bits());
-        if (r.found_existing) return false;
+        if (r.found_existing) {
+            // Item exists — prepend an additional link to record this derivation.
+            const item_abs = r.value_ptr.*;
+            const link_idx: u32 = @intCast(self.link_pool.items.len);
+            var new_link = link;
+            new_link.next = self.item_link_head.items[item_abs];
+            try self.link_pool.append(self.allocator, new_link);
+            self.item_link_head.items[item_abs] = link_idx;
+            return false;
+        }
+        // New item — record it and its first link.
+        const abs_idx: u32 = @intCast(self.items.items.len);
+        r.value_ptr.* = abs_idx;
         try self.items.append(self.allocator, item);
+        const link_idx: u32 = @intCast(self.link_pool.items.len);
+        var first_link = link;
+        first_link.next = NO_LINK;
+        try self.link_pool.append(self.allocator, first_link);
+        try self.item_link_head.append(self.allocator, link_idx);
         return true;
     }
 
     /// Stage `item` for the *next* set (used by Scan).
     ///
-    /// Returns `true` if the item was new and was staged.
-    /// Returns `false` if an identical item was already staged; no-op.
-    ///
-    /// Staged items are flushed into the flat `items` array on the next
-    /// `openSet()` call.
-    pub fn addToNextSet(self: *Self, item: EarleyItem) !bool {
+    /// If `item` is new in the staging area: stages it and returns `true`.
+    /// If already staged: prepends `link` to its link list and returns `false`.
+    pub fn addToNextSet(self: *Self, item: EarleyItem, link: EarleyLink) !bool {
         const r = try self.next_hash.getOrPut(self.allocator, item.bits());
-        if (r.found_existing) return false;
+        if (r.found_existing) {
+            const next_item_idx = r.value_ptr.*;
+            const link_idx: u32 = @intCast(self.link_pool.items.len);
+            var new_link = link;
+            new_link.next = self.next_item_link_head.items[next_item_idx];
+            try self.link_pool.append(self.allocator, new_link);
+            self.next_item_link_head.items[next_item_idx] = link_idx;
+            return false;
+        }
+        const next_item_idx: u32 = @intCast(self.next_items.items.len);
+        r.value_ptr.* = next_item_idx;
         try self.next_items.append(self.allocator, item);
+        const link_idx: u32 = @intCast(self.link_pool.items.len);
+        var first_link = link;
+        first_link.next = NO_LINK;
+        try self.link_pool.append(self.allocator, first_link);
+        try self.next_item_link_head.append(self.allocator, link_idx);
         return true;
     }
 
@@ -264,23 +282,8 @@ pub const Chart = struct {
 
     /// Return a slice of all items in set `set_idx`.
     ///
-    /// For the current (active) set this slice is live — it grows each time
-    /// `addToCurrentSet` appends a new item.  An index-based loop over the
-    /// returned slice therefore serves as the Earley work-list:
-    ///
-    /// ```zig
-    /// const s = chart.setCount() - 1;
-    /// var i: usize = 0;
-    /// while (i < chart.getSet(s).len) : (i += 1) {
-    ///     const it = chart.getSet(s)[i];
-    ///     // predict / complete may call addToCurrentSet here; slice grows
-    /// }
-    /// ```
-    ///
-    /// For completed sets (any `set_idx` < current), the slice is stable
-    /// and immutable.
-    ///
-    /// Asserts `set_idx < setCount()` in safe build modes.
+    /// For the current (active) set the slice grows live as items are added —
+    /// the Parser's work-list loop uses this property.
     pub fn getSet(self: *const Self, set_idx: u32) []const EarleyItem {
         std.debug.assert(set_idx < self.set_starts.items.len);
         const start = self.set_starts.items[set_idx];
@@ -289,6 +292,23 @@ pub const Chart = struct {
         else
             @intCast(self.items.items.len);
         return self.items.items[start..end];
+    }
+
+    /// Absolute index of item `rel_idx` within set `set_idx`.
+    ///
+    /// Used by `Parser` to build links: each link needs the absolute index
+    /// of the predecessor/completer item, not the relative position within
+    /// its set.
+    pub fn absoluteIdx(self: *const Self, set_idx: u32, rel_idx: u32) u32 {
+        return self.set_starts.items[set_idx] + rel_idx;
+    }
+
+    /// Return an iterator over all links for the item at `abs_idx`.
+    pub fn linksOf(self: *const Self, abs_idx: u32) EarleyLinkIter {
+        return .{
+            .pool    = self.link_pool.items,
+            .current = self.item_link_head.items[abs_idx],
+        };
     }
 
     /// Number of Earley sets opened so far (including the current one).
@@ -301,12 +321,11 @@ pub const Chart = struct {
 
 const testing = std.testing;
 
-// Convenience constructor — avoids repeating field names in every test.
 fn eItem(rule: u16, dot: u8, origin: u32) EarleyItem {
     return .{ .rule_idx = rule, .dot = dot, .origin = origin };
 }
 
-// ── Test 1: EarleyItem size and field layout ──────────────────────────────────
+// ── Test 1: EarleyItem ────────────────────────────────────────────────────────
 
 test "EarleyItem: packed into exactly 8 bytes" {
     try testing.expectEqual(@as(usize, 8), @sizeOf(EarleyItem));
@@ -323,8 +342,7 @@ test "EarleyItem: field round-trip" {
 test "EarleyItem: eql and bits" {
     const a = eItem(1, 2, 3);
     const b = eItem(1, 2, 3);
-    const c = eItem(1, 2, 4); // differs only in origin
-
+    const c = eItem(1, 2, 4);
     try testing.expect(a.eql(b));
     try testing.expect(!a.eql(c));
     try testing.expectEqual(a.bits(), b.bits());
@@ -337,9 +355,9 @@ test "Chart: addToCurrentSet and getSet" {
     var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
-    try chart.openSet(); // set 0
-    _ = try chart.addToCurrentSet(eItem(0, 0, 0));
-    _ = try chart.addToCurrentSet(eItem(1, 0, 0));
+    try chart.openSet();
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0), noLink());
+    _ = try chart.addToCurrentSet(eItem(1, 0, 0), noLink());
 
     const s0 = chart.getSet(0);
     try testing.expectEqual(@as(usize, 2), s0.len);
@@ -347,64 +365,65 @@ test "Chart: addToCurrentSet and getSet" {
     try testing.expect(s0[1].eql(eItem(1, 0, 0)));
 }
 
-// ── Test 3: deduplication within a set ───────────────────────────────────────
+// ── Test 3: deduplication ────────────────────────────────────────────────────
 
-test "Chart: duplicate items in one set are rejected" {
+test "Chart: duplicate items are rejected but links are recorded" {
     var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet();
-    const r1 = try chart.addToCurrentSet(eItem(0, 0, 0));
-    const r2 = try chart.addToCurrentSet(eItem(0, 0, 0)); // exact duplicate
-    const r3 = try chart.addToCurrentSet(eItem(0, 1, 0)); // different dot — not a dup
+    const r1 = try chart.addToCurrentSet(eItem(0, 0, 0), noLink());
+    const r2 = try chart.addToCurrentSet(eItem(0, 0, 0), noLink()); // duplicate
+    const r3 = try chart.addToCurrentSet(eItem(0, 1, 0), noLink()); // different dot
 
-    try testing.expect(r1);  // new
-    try testing.expect(!r2); // duplicate — rejected
-    try testing.expect(r3);  // new
+    try testing.expect(r1);
+    try testing.expect(!r2); // rejected — but link was recorded
+    try testing.expect(r3);
 
+    // Only 2 items in the set (dedup works).
     try testing.expectEqual(@as(usize, 2), chart.getSet(0).len);
+
+    // The first item (abs index 0) now has 2 links chained together.
+    var iter = chart.linksOf(0);
+    _ = iter.next().?; // first link (from r2 add, prepended)
+    _ = iter.next().?; // second link (from r1 add)
+    try testing.expect(iter.next() == null);
 }
 
 // ── Test 4: work-list semantics ───────────────────────────────────────────────
 
 test "Chart: items added mid-walk are visible to the same loop" {
-    // This is the core property the Earley algorithm depends on.
-    // Predict/Complete add new items while we are already iterating the set.
-    // The index-based loop must see those items on subsequent iterations.
     var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet();
-    _ = try chart.addToCurrentSet(eItem(0, 0, 0)); // seed item
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0), noLink());
 
     var idx: usize = 0;
     while (idx < chart.getSet(0).len) : (idx += 1) {
-        // Simulate: processing item 0 triggers a predict that adds item 1.
-        if (idx == 0) _ = try chart.addToCurrentSet(eItem(1, 0, 0));
-        // Simulate: processing item 1 triggers a predict that adds item 2.
-        if (idx == 1) _ = try chart.addToCurrentSet(eItem(2, 0, 0));
+        if (idx == 0) _ = try chart.addToCurrentSet(eItem(1, 0, 0), noLink());
+        if (idx == 1) _ = try chart.addToCurrentSet(eItem(2, 0, 0), noLink());
     }
 
     try testing.expectEqual(@as(usize, 3), chart.getSet(0).len);
     try testing.expect(chart.getSet(0)[2].eql(eItem(2, 0, 0)));
 }
 
-// ── Test 5: next-set staging and flushing ────────────────────────────────────
+// ── Test 5: next-set staging ──────────────────────────────────────────────────
 
 test "Chart: addToNextSet items appear in the next set after openSet" {
     var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
-    try chart.openSet(); // set 0
-    _ = try chart.addToCurrentSet(eItem(0, 0, 0));
+    try chart.openSet();
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0), noLink());
 
-    // Scan produces one item for set 1.
-    const s1 = try chart.addToNextSet(eItem(0, 1, 0));
-    const s2 = try chart.addToNextSet(eItem(0, 1, 0)); // duplicate — rejected
+    const s1 = try chart.addToNextSet(eItem(0, 1, 0), noLink());
+    const s2 = try chart.addToNextSet(eItem(0, 1, 0), noLink()); // duplicate
     try testing.expect(s1);
     try testing.expect(!s2);
 
-    try chart.openSet(); // set 1: flushes the staged item
+    try chart.openSet();
 
     try testing.expectEqual(@as(usize, 2), chart.setCount());
     try testing.expectEqual(@as(usize, 1), chart.getSet(0).len);
@@ -412,45 +431,59 @@ test "Chart: addToNextSet items appear in the next set after openSet" {
     try testing.expect(chart.getSet(1)[0].eql(eItem(0, 1, 0)));
 }
 
-// ── Test 6: scanned items block predict/complete duplicates ───────────────────
+// ── Test 6: scanned items seed current_hash ───────────────────────────────────
 
 test "Chart: Scan-staged items are already in current_hash after openSet" {
-    // If Scan places item X into the next-set staging area, and then after
-    // openSet() the Predictor also tries to add X, the add must be a no-op.
-    // This matters for Aycock-Horspool spontaneous completion: the predictor
-    // and the scanner can independently produce the same item.
     var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
-    try chart.openSet(); // set 0
-    _ = try chart.addToNextSet(eItem(5, 0, 0)); // staged by Scan
+    try chart.openSet();
+    _ = try chart.addToNextSet(eItem(5, 0, 0), noLink());
 
-    try chart.openSet(); // set 1: flushes eItem(5,0,0)
+    try chart.openSet();
 
-    const added = try chart.addToCurrentSet(eItem(5, 0, 0)); // Predict tries same item
-    try testing.expect(!added); // already there — rejected
+    const added = try chart.addToCurrentSet(eItem(5, 0, 0), noLink());
+    try testing.expect(!added);
     try testing.expectEqual(@as(usize, 1), chart.getSet(1).len);
 }
 
-// ── Test 7: completed sets are sealed ────────────────────────────────────────
+// ── Test 7: past sets are sealed ─────────────────────────────────────────────
 
 test "Chart: past set slices are stable after openSet" {
     var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
-    try chart.openSet(); // set 0
-    _ = try chart.addToCurrentSet(eItem(0, 0, 0));
-    _ = try chart.addToCurrentSet(eItem(1, 0, 0));
+    try chart.openSet();
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0), noLink());
+    _ = try chart.addToCurrentSet(eItem(1, 0, 0), noLink());
     const snapshot_len = chart.getSet(0).len;
 
-    try chart.openSet(); // set 1
-    _ = try chart.addToCurrentSet(eItem(2, 0, 1));
+    try chart.openSet();
+    _ = try chart.addToCurrentSet(eItem(2, 0, 1), noLink());
 
-    // Set 0's slice is unchanged.
     try testing.expectEqual(snapshot_len, chart.getSet(0).len);
     try testing.expectEqual(@as(usize, 2), chart.getSet(0).len);
-
-    // Set 1 has its own item.
     try testing.expectEqual(@as(usize, 1), chart.getSet(1).len);
     try testing.expect(chart.getSet(1)[0].eql(eItem(2, 0, 1)));
+}
+
+// ── Test 8: absoluteIdx ───────────────────────────────────────────────────────
+
+test "Chart: absoluteIdx maps set+relative to flat index" {
+    var chart = Chart.init(testing.allocator);
+    defer chart.deinit();
+
+    try chart.openSet(); // set 0
+    _ = try chart.addToCurrentSet(eItem(0, 0, 0), noLink()); // abs 0
+    _ = try chart.addToCurrentSet(eItem(1, 0, 0), noLink()); // abs 1
+
+    _ = try chart.addToNextSet(eItem(0, 1, 0), noLink()); // will be abs 2
+
+    try chart.openSet(); // set 1
+    _ = try chart.addToCurrentSet(eItem(2, 0, 1), noLink()); // abs 3
+
+    try testing.expectEqual(@as(u32, 0), chart.absoluteIdx(0, 0));
+    try testing.expectEqual(@as(u32, 1), chart.absoluteIdx(0, 1));
+    try testing.expectEqual(@as(u32, 2), chart.absoluteIdx(1, 0));
+    try testing.expectEqual(@as(u32, 3), chart.absoluteIdx(1, 1));
 }

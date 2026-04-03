@@ -64,6 +64,12 @@ pub const Parser = @import("Parser.zig").Parser;
 pub const ParseOutcome = @import("Parser.zig").ParseOutcome;
 pub const ParseResult = @import("ParseResult.zig").ParseResult;
 
+pub const PackedRef = @import("Sppf.zig").PackedRef;
+pub const TreeSelector = @import("Sppf.zig").TreeSelector;
+pub const TreeNode = @import("Sppf.zig").TreeNode;
+pub const ParseTree = @import("Sppf.zig").ParseTree;
+pub const Sppf = @import("Sppf.zig").Sppf;
+
 // Re-export limits for users who want to validate at comptime.
 pub const max_nonterminals = @import("Grammar.zig").max_nonterminals;
 pub const max_rules = @import("Grammar.zig").max_rules;
@@ -82,6 +88,5 @@ comptime {
     _ = @import("Chart.zig");
     _ = @import("Parser.zig");
     _ = @import("ParseResult.zig");
-    // Add more as they are implemented:
-    // _ = @import("Parser.zig");
+    _ = @import("Sppf.zig");
 }

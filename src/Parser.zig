@@ -63,6 +63,9 @@ const Grammar = @import("Grammar.zig").Grammar;
 const Nullable = @import("Nullable.zig").Nullable;
 const Chart = @import("Chart.zig").Chart;
 const EarleyItem = @import("Chart.zig").EarleyItem;
+const EarleyLink = @import("Chart.zig").EarleyLink;
+const NO_LINK = @import("Chart.zig").NO_LINK;
+const noLink = @import("Chart.zig").noLink;
 const ParseResult = @import("ParseResult.zig").ParseResult;
 
 // ── ParseOutcome ──────────────────────────────────────────────────────────────
@@ -152,7 +155,7 @@ pub fn Parser(comptime Token: type) type {
                     .rule_idx = @intCast(rule_idx),
                     .dot      = 0,
                     .origin   = 0,
-                });
+                }, noLink());
             }
 
             // ── Main loop: process sets 0 … n ──────────────────────────────
@@ -174,13 +177,13 @@ pub fn Parser(comptime Token: type) type {
                         // Active item: dot is before some symbol.
                         const sym = self.grammar.rhs(item.rule_idx)[item.dot];
                         if (sym.is_terminal) {
-                            try self.scan(item, s, n, tokens, &chart);
+                            try self.scan(item, s, n, tokens, idx, &chart);
                         } else {
-                            try self.predict(item, s, @intCast(sym.index), &chart);
+                            try self.predict(item, s, @intCast(sym.index), idx, &chart);
                         }
                     } else {
                         // Complete item: dot is past the last symbol.
-                        try self.complete(item, s, &chart);
+                        try self.complete(item, s, idx, &chart);
                     }
                 }
 
@@ -243,23 +246,32 @@ pub fn Parser(comptime Token: type) type {
             item:  EarleyItem,
             s:     u32,
             b:     u16,
+            idx:   usize,
             chart: *Chart,
         ) !void {
             // Add seed items for every rule with LHS = b.
+            // These are new hypothesis starts — no predecessor to record.
             for (self.grammar.rulesFor(b)) |rule_idx| {
                 _ = try chart.addToCurrentSet(.{
                     .rule_idx = @intCast(rule_idx),
                     .dot      = 0,
                     .origin   = s,
-                });
+                }, noLink());
             }
 
             // AH spontaneous completion: if b can derive ε, advance past it.
+            // The predecessor is `item` itself (at abs index absoluteIdx(s, idx)).
+            // comp_abs carries the nullable nonterminal index for SPPF use.
             if (self.nullable.isNtNullable(b)) {
                 _ = try chart.addToCurrentSet(.{
                     .rule_idx = item.rule_idx,
                     .dot      = item.dot + 1, // safe: item.dot < rhs_len ≤ 255
                     .origin   = item.origin,
+                }, .{
+                    .kind     = .ah_nullable,
+                    .pred_abs = chart.absoluteIdx(s, @intCast(idx)),
+                    .comp_abs = @as(u32, b),
+                    .next     = NO_LINK,
                 });
             }
         }
@@ -280,6 +292,7 @@ pub fn Parser(comptime Token: type) type {
             s:      u32,
             n:      usize,
             tokens: []const Token,
+            idx:    usize,
             chart:  *Chart,
         ) !void {
             if (s >= n) return; // no token to consume
@@ -289,6 +302,11 @@ pub fn Parser(comptime Token: type) type {
                     .rule_idx = item.rule_idx,
                     .dot      = item.dot + 1, // safe: item.dot < rhs_len ≤ 255
                     .origin   = item.origin,
+                }, .{
+                    .kind     = .scan,
+                    .pred_abs = chart.absoluteIdx(s, @intCast(idx)),
+                    .comp_abs = NO_LINK,
+                    .next     = NO_LINK,
                 });
             }
         }
@@ -312,9 +330,9 @@ pub fn Parser(comptime Token: type) type {
             self:  Self,
             item:  EarleyItem,
             s:     u32,
+            idx:   usize,
             chart: *Chart,
         ) !void {
-            _ = s; // used only to clarify intent; items go to chart's current set
             const a            = self.grammar.rules[item.rule_idx].lhs;
             const origin_len   = chart.getSet(item.origin).len; // snapshot
 
@@ -338,6 +356,15 @@ pub fn Parser(comptime Token: type) type {
                         .rule_idx = past.rule_idx,
                         .dot      = past.dot + 1, // safe: past.dot < rhs_len ≤ 255
                         .origin   = past.origin,
+                    }, .{
+                        // pred_abs: the item in set `item.origin` that was waiting
+                        //   for nonterminal a — i.e. `past` at position pi.
+                        // comp_abs: the complete item that triggered this advance —
+                        //   i.e. `item` itself at position idx in set s.
+                        .kind     = .complete,
+                        .pred_abs = chart.absoluteIdx(item.origin, @intCast(pi)),
+                        .comp_abs = chart.absoluteIdx(s, @intCast(idx)),
+                        .next     = NO_LINK,
                     });
                 }
             }
