@@ -427,35 +427,62 @@ pub fn Sppf(comptime Token: type) type {
 
             /// Return the preferred link for `abs_idx` according to the selector.
             ///
-            /// Iterates all links and keeps the current best, replacing it
-            /// whenever a later candidate is preferred.
+            /// Two-phase design:
             ///
-            /// **AH-nullable priority**: when both an `.ah_nullable` link and a
-            /// `.complete` link exist for the same item, the `.ah_nullable` always
-            /// wins regardless of the selector.  This situation arises because the
-            /// Aycock-Horspool mechanism adds a spontaneous completion at predict
-            /// time, and then the standard Earley `complete` step adds the same
-            /// item again via an explicit empty-rule completion.  Both represent
-            /// the same structural derivation (the nullable NT deriving ε).
-            /// Preferring `.ah_nullable` yields a clean `Epsilon` node in the
-            /// tree instead of an `Inner` node with zero children.
+            /// **Phase 1 — collect AH NT indices.**  Walk the link list once
+            /// to record which nullable nonterminals have already been covered
+            /// by an `.ah_nullable` link.
+            ///
+            /// **Phase 2 — apply selector, skipping phantom completes.**  Walk
+            /// the list again; for each `.complete` link check whether it is a
+            /// "phantom" — a zero-width completion of the same NT that phase 1
+            /// already recorded.  Phantom links arise because the
+            /// Aycock-Horspool mechanism adds a spontaneous completion at
+            /// predict time, and the standard Earley `complete` step later adds
+            /// the same item via an explicit empty-rule completion.  Both
+            /// encode the same structural derivation (nullable NT deriving ε);
+            /// suppressing the phantom means `preferCandidate` and all the
+            /// selector variants below have no knowledge of AH internals.
+            ///
+            /// **Bound on `ah_nts`:** each unique parent item triggers at most
+            /// one AH advance to a given target item (since the parent is
+            /// deduplicated before predict fires).  A capacity of 8 is
+            /// therefore unreachable in practice; `appendAssumeCapacity` is safe.
             fn bestLink(self: *Extractor, abs_idx: u32, cur_end: u32) EarleyLink {
-                var it   = self.chart.linksOf(abs_idx);
-                var best = it.next() orelse return noLink();
-                while (it.next()) |candidate| {
-                    // AH-nullable supersedes complete for the same item (not
-                    // structural ambiguity — see doc comment above).
-                    if (candidate.kind == .ah_nullable and best.kind == .complete) {
-                        best = candidate;
-                        continue;
+                // Phase 1: record NT indices covered by ah_nullable links.
+                // Capacity 8: each unique parent item can contribute at most
+                // one ah_nullable to a given target item, and a single RHS
+                // position can only hold one nullable NT symbol.
+                var ah_nts_buf: [8]u32 = undefined;
+                var ah_nts_len: usize  = 0;
+                {
+                    var it = self.chart.linksOf(abs_idx);
+                    while (it.next()) |link| {
+                        if (link.kind == .ah_nullable and ah_nts_len < ah_nts_buf.len) {
+                            ah_nts_buf[ah_nts_len] = link.comp_abs;
+                            ah_nts_len += 1;
+                        }
                     }
-                    if (candidate.kind == .complete and best.kind == .ah_nullable)
-                        continue; // already holding the better ah_nullable
-
-                    if (self.preferCandidate(candidate, best, cur_end))
-                        best = candidate;
                 }
-                return best;
+                const ah_nts = ah_nts_buf[0..ah_nts_len];
+
+                // Phase 2: pick best non-phantom link via selector.
+                var best: ?EarleyLink = null;
+                var it = self.chart.linksOf(abs_idx);
+                while (it.next()) |link| {
+                    // Suppress a complete link that is the phantom duplicate of
+                    // an ah_nullable: zero-width span for the same nullable NT.
+                    if (link.kind == .complete and ah_nts_len > 0) {
+                        const comp     = self.chart.items.items[link.comp_abs];
+                        const lhs: u32 = self.grammar.rules[comp.rule_idx].lhs;
+                        if (comp.origin == cur_end and
+                            std.mem.indexOfScalar(u32, ah_nts, lhs) != null)
+                            continue;
+                    }
+                    if (best == null or self.preferCandidate(link, best.?, cur_end))
+                        best = link;
+                }
+                return best orelse noLink();
             }
 
             /// Return `true` if `candidate` should replace `current` as best.
