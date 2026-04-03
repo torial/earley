@@ -156,6 +156,11 @@ pub fn Grammar(comptime Token: type) type {
         rules_by_nt: []const u32, // flattened rule indices
         rules_by_nt_start: []const u32, // rules_by_nt_start[n]..rules_by_nt_start[n+1]
 
+        /// True when all slices are backed by comptime-allocated (rodata) memory
+        /// produced by `defineGrammar`.  When set, `deinit` is a safe no-op —
+        /// there is no heap memory to free.
+        comptime_backed: bool = false,
+
         // ── Helpers ───────────────────────────────────────────────────────────
 
         /// Returns the RHS symbol slice for rule `rule_idx`.
@@ -195,7 +200,11 @@ pub fn Grammar(comptime Token: type) type {
         }
 
         /// Release all memory allocated by `GrammarBuilder.compile`.
+        ///
+        /// No-op when `comptime_backed` is true — comptime grammars are backed
+        /// by rodata and have no heap allocations to free.
         pub fn deinit(self: *Self, allocator: Allocator) void {
+            if (self.comptime_backed) return;
             allocator.free(self.rules);
             allocator.free(self.symbol_buf);
             allocator.free(self.terminals);
