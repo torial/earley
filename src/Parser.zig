@@ -252,7 +252,6 @@ pub fn Parser(comptime Token: type) type {
         /// ```
         pub fn scratchSize(self: Self, n: usize) usize {
             const rules: usize = self.grammar.ruleCount();
-            const nts:   usize = self.grammar.ntCount();
             const sets:  usize = n + 2;
 
             // Items, links, and link-heads: one of each per (rule × set).
@@ -265,19 +264,15 @@ pub fn Parser(comptime Token: type) type {
             // with load-factor slack and ArrayList-doubling waste already included.
             const hash_mem: usize = rules * 512;
 
-            // Leo flat memo table (grows by nt_count each set) + two scratch slices.
-            const leo_mem: usize = sets * nts * @sizeOf(?EarleyItem) * 2
-                                 + nts * (@sizeOf(u32) + @sizeOf(?EarleyItem));
-
             // Fixed overhead: struct headers, set_starts, alignment padding.
             const fixed: usize = 4096;
 
-            return items_mem + hash_mem + leo_mem + fixed;
+            return items_mem + hash_mem + fixed;
         }
 
         /// Recognise `tokens` using caller-supplied scratch memory.
         ///
-        /// Runs the same Leo-optimised recogniser as `recognize`, but uses a
+        /// Runs the same recogniser as `recognize`, but uses a
         /// `FixedBufferAllocator` over `scratch` instead of the heap.
         ///
         /// ## Returns
@@ -310,32 +305,13 @@ pub fn Parser(comptime Token: type) type {
             return p.recognize(tokens) catch error.BufferTooSmall;
         }
 
-        // ── Leo recogniser ────────────────────────────────────────────────
+        // ── Recogniser ───────────────────────────────────────────────────
 
-        /// Recognise `tokens` using Leo's right-recursion optimisation.
+        /// Recognise `tokens`: returns `true` iff the input is in the grammar's
+        /// language.
         ///
-        /// ## What Leo does
-        ///
-        /// In the standard Earley complete step, completing nonterminal A at
-        /// set `i` scans the *entire* origin set `j` for items that were
-        /// waiting for A — O(|set j|) work.  For a right-recursive grammar
-        /// like `S → 'a' S | 'a'`, this accumulates to O(n²) total.
-        ///
-        /// Leo (1991) observes that when set `j` contains *exactly one* item
-        /// of the form `[B → α • A, k]` where A is the *last* symbol, the
-        /// completion is deterministic.  A *transitive (Leo) item* Λ(A, j) is
-        /// precomputed after each set, and when A later completes at set `i`,
-        /// the representative item is added directly — O(1) per completion —
-        /// making right-linear grammars O(n).
-        ///
-        /// ## API contract
-        ///
-        /// Returns `true` iff the input is in the grammar's language.
-        ///
-        /// **Limitations vs `parse`:**
-        ///   - Returns only a bool — no chart, no SPPF, no error positions.
-        ///   - Leo shortcuts bypass complete link recording, so `Sppf.buildTree`
-        ///     is not available for the result.
+        /// Runs the same predict/scan/complete algorithm as `parse` but discards
+        /// the chart on return, so no SPPF or error positions are available.
         ///
         /// Use `parse` (or `parseResult`) when you need parse trees or
         /// structured error messages.  `recognize` is the right choice for
@@ -344,25 +320,10 @@ pub fn Parser(comptime Token: type) type {
             var chart = Chart.init(self.allocator);
             defer chart.deinit();
 
-            // Leo table: flat array, layout leo_buf[set * nt_count + nt].
-            // One ?EarleyItem slot per (set, nonterminal) pair; null = no memo.
-            // Avoids one hash-map allocation per Earley set; indexed in O(1).
-            const nt_count: u16 = self.grammar.ntCount();
-            var leo_buf = std.ArrayListUnmanaged(?EarleyItem){};
-            defer leo_buf.deinit(self.allocator);
-
-            // Scratch buffers for buildLeoMemos — allocated once here, then
-            // @memset-reset at the start of each call, avoiding per-set allocs.
-            const leo_counts   = try self.allocator.alloc(u32,         nt_count);
-            defer self.allocator.free(leo_counts);
-            const leo_triggers = try self.allocator.alloc(?EarleyItem, nt_count);
-            defer self.allocator.free(leo_triggers);
-
             const n: u32 = @intCast(tokens.len);
 
             // ── Seed set 0 ─────────────────────────────────────────────────
             try chart.openSet();
-            try leo_buf.appendNTimes(self.allocator, null, nt_count);
             for (self.grammar.rulesFor(self.grammar.start)) |rule_idx| {
                 _ = try chart.addToCurrentSet(.{
                     .rule_idx = @intCast(rule_idx),
@@ -386,16 +347,12 @@ pub fn Parser(comptime Token: type) type {
                             try self.predict(item, s, @intCast(sym.index), idx, &chart);
                         }
                     } else {
-                        try self.leoComplete(item, s, idx, &chart, leo_buf.items, nt_count);
+                        try self.complete(item, s, idx, &chart);
                     }
                 }
 
-                // Build Leo memos after the set is fully closed.
-                self.buildLeoMemos(s, &chart, &leo_buf, nt_count, leo_counts, leo_triggers);
-
                 if (s >= n) break;
                 try chart.openSet();
-                try leo_buf.appendNTimes(self.allocator, null, nt_count);
                 s += 1;
             }
 
@@ -549,139 +506,6 @@ pub fn Parser(comptime Token: type) type {
                         .next     = NO_LINK,
                     });
                 }
-            }
-        }
-        // ── Leo helpers (used only by recognize) ──────────────────────────
-
-        /// Complete step for `recognize`: consults Leo memos before falling
-        /// back to the normal O(|origin_set|) scan.
-        ///
-        /// When Λ(a, j) is defined in the Leo table, the representative item
-        /// is added to the current set directly and the method returns — O(1).
-        /// Otherwise the full origin-set scan runs as usual.
-        fn leoComplete(
-            self:     Self,
-            item:     EarleyItem,
-            s:        u32,
-            idx:      usize,
-            chart:    *Chart,
-            leo_buf:  []const ?EarleyItem,
-            nt_count: u16,
-        ) !void {
-            const a = self.grammar.rules[item.rule_idx].lhs;
-            const j = item.origin;
-
-            // Leo shortcut: Λ(a, j) defined → add representative directly.
-            // Index into flat layout: leo_buf[j * nt_count + a].
-            //
-            // Note: we do NOT return here after adding the Leo chain item.
-            // Left-recursive items (e.g. T → T • * F) are waiting for A in
-            // the origin set but are NOT Leo triggers (A is not the last symbol).
-            // If we returned early, those items would never advance, breaking
-            // left-recursive grammars. Fall through to normal complete so that
-            // both the right-linear chain item AND any left-recursive advances
-            // are produced.
-            const slot = @as(usize, j) * nt_count + a;
-            if (slot < leo_buf.len) {
-                if (leo_buf[slot]) |top| {
-                    _ = try chart.addToCurrentSet(top, .{
-                        .kind     = .complete,
-                        .pred_abs = NO_LINK, // chain bypassed; no single predecessor
-                        .comp_abs = chart.absoluteIdx(s, @intCast(idx)),
-                        .next     = NO_LINK,
-                    });
-                    // fall through to normal complete intentionally
-                }
-            }
-
-            // Normal complete: scan origin set for items waiting for a.
-            const origin_len = chart.getSet(j).len;
-            var pi: usize = 0;
-            while (pi < origin_len) : (pi += 1) {
-                const past      = chart.getSet(j)[pi];
-                const past_rule = self.grammar.rules[past.rule_idx];
-                if (past.dot >= past_rule.rhs_len) continue;
-                const next = self.grammar.rhs(past.rule_idx)[past.dot];
-                if (!next.is_terminal and next.index == a) {
-                    _ = try chart.addToCurrentSet(.{
-                        .rule_idx = past.rule_idx,
-                        .dot      = past.dot + 1,
-                        .origin   = past.origin,
-                    }, .{
-                        .kind     = .complete,
-                        .pred_abs = chart.absoluteIdx(j, @intCast(pi)),
-                        .comp_abs = chart.absoluteIdx(s, @intCast(idx)),
-                        .next     = NO_LINK,
-                    });
-                }
-            }
-        }
-
-        /// Build Leo transitive memos for set `s` after it is fully processed.
-        ///
-        /// For each nonterminal A: if set `s` contains exactly one active item
-        /// `[B → α • A, k]` where A is the *last* symbol of B's rule, define
-        /// the transitive item Λ(A, s):
-        ///
-        ///   - If Λ(B, k) already exists: Λ(A, s) = Λ(B, k)  (chain propagates)
-        ///   - Otherwise: Λ(A, s) = [B → α A •, k]             (direct advance)
-        ///
-        /// Two or more triggers for the same A mean the position is ambiguous
-        /// for A and Leo cannot safely shortcut it.
-        ///
-        /// `counts` and `triggers` are caller-owned scratch slices of length
-        /// `nt_count`.  They are reset at the top of each call; the caller
-        /// allocates them once and reuses them across sets.
-        fn buildLeoMemos(
-            self:     Self,
-            s:        u32,
-            chart:    *const Chart,
-            leo_buf:  *std.ArrayListUnmanaged(?EarleyItem),
-            nt_count: u16,
-            counts:   []u32,
-            triggers: []?EarleyItem,
-        ) void {
-            @memset(counts,   0);
-            @memset(triggers, null);
-
-            const set = chart.getSet(s);
-
-            // Phase 1: count and record first trigger per NT.
-            for (set) |item| {
-                const rule = self.grammar.rules[item.rule_idx];
-                if (item.dot >= rule.rhs_len) continue;          // complete item
-                const sym = self.grammar.rhs(item.rule_idx)[item.dot];
-                if (sym.is_terminal) continue;                    // terminal after dot
-                if (item.dot + 1 != rule.rhs_len) continue;      // A must be last symbol
-
-                const a: u16 = @intCast(sym.index);
-                if (counts[a] == 0) triggers[a] = item;          // record first trigger
-                counts[a] += 1;
-            }
-
-            // Phase 2: build Leo entries for NTs with exactly one trigger.
-            for (0..nt_count) |a_usize| {
-                if (counts[a_usize] != 1) continue;
-                const a: u16  = @intCast(a_usize);
-                const trigger = triggers[a].?;
-                const b: u16  = self.grammar.rules[trigger.rule_idx].lhs;
-                const k       = trigger.origin;
-
-                // Direct item: the advance of trigger past A.
-                const direct = EarleyItem{
-                    .rule_idx = trigger.rule_idx,
-                    .dot      = trigger.dot + 1,
-                    .origin   = trigger.origin,
-                };
-
-                // Λ(a, s) = Λ(b, k) if defined, else direct.
-                const kslot = @as(usize, k) * nt_count + b;
-                const top: EarleyItem = if (kslot < leo_buf.items.len)
-                    leo_buf.items[kslot] orelse direct
-                else
-                    direct;
-
-                leo_buf.items[@as(usize, s) * nt_count + a] = top;
             }
         }
     };
