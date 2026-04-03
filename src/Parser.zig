@@ -269,6 +269,13 @@ pub fn Parser(comptime Token: type) type {
             var leo_buf = std.ArrayListUnmanaged(?EarleyItem){};
             defer leo_buf.deinit(self.allocator);
 
+            // Scratch buffers for buildLeoMemos — allocated once here, then
+            // @memset-reset at the start of each call, avoiding per-set allocs.
+            const leo_counts   = try self.allocator.alloc(u32,         nt_count);
+            defer self.allocator.free(leo_counts);
+            const leo_triggers = try self.allocator.alloc(?EarleyItem, nt_count);
+            defer self.allocator.free(leo_triggers);
+
             const n: u32 = @intCast(tokens.len);
 
             // ── Seed set 0 ─────────────────────────────────────────────────
@@ -302,7 +309,7 @@ pub fn Parser(comptime Token: type) type {
                 }
 
                 // Build Leo memos after the set is fully closed.
-                try self.buildLeoMemos(s, &chart, &leo_buf, nt_count);
+                self.buildLeoMemos(s, &chart, &leo_buf, nt_count, leo_counts, leo_triggers);
 
                 if (s >= n) break;
                 try chart.openSet();
@@ -531,21 +538,25 @@ pub fn Parser(comptime Token: type) type {
         ///
         /// Two or more triggers for the same A mean the position is ambiguous
         /// for A and Leo cannot safely shortcut it.
+        ///
+        /// `counts` and `triggers` are caller-owned scratch slices of length
+        /// `nt_count`.  They are reset at the top of each call; the caller
+        /// allocates them once and reuses them across sets.
         fn buildLeoMemos(
             self:     Self,
             s:        u32,
             chart:    *const Chart,
             leo_buf:  *std.ArrayListUnmanaged(?EarleyItem),
             nt_count: u16,
-        ) !void {
+            counts:   []u32,
+            triggers: []?EarleyItem,
+        ) void {
+            @memset(counts,   0);
+            @memset(triggers, null);
+
             const set = chart.getSet(s);
 
-            // Count items per NT that has it as the rightmost symbol after the dot.
-            var counts: std.AutoHashMapUnmanaged(u16, u32)      = .{};
-            var triggers: std.AutoHashMapUnmanaged(u16, EarleyItem) = .{};
-            defer counts.deinit(self.allocator);
-            defer triggers.deinit(self.allocator);
-
+            // Phase 1: count and record first trigger per NT.
             for (set) |item| {
                 const rule = self.grammar.rules[item.rule_idx];
                 if (item.dot >= rule.rhs_len) continue;          // complete item
@@ -554,20 +565,15 @@ pub fn Parser(comptime Token: type) type {
                 if (item.dot + 1 != rule.rhs_len) continue;      // A must be last symbol
 
                 const a: u16 = @intCast(sym.index);
-                const r = try counts.getOrPut(self.allocator, a);
-                if (!r.found_existing) {
-                    r.value_ptr.* = 0;
-                    try triggers.put(self.allocator, a, item);
-                }
-                r.value_ptr.* += 1;
+                if (counts[a] == 0) triggers[a] = item;          // record first trigger
+                counts[a] += 1;
             }
 
-            // Build Leo entries for NTs with exactly one trigger.
-            var it = counts.iterator();
-            while (it.next()) |kv| {
-                if (kv.value_ptr.* != 1) continue;
-                const a       = kv.key_ptr.*;
-                const trigger = triggers.get(a).?;
+            // Phase 2: build Leo entries for NTs with exactly one trigger.
+            for (0..nt_count) |a_usize| {
+                if (counts[a_usize] != 1) continue;
+                const a: u16  = @intCast(a_usize);
+                const trigger = triggers[a].?;
                 const b: u16  = self.grammar.rules[trigger.rule_idx].lhs;
                 const k       = trigger.origin;
 
