@@ -573,6 +573,14 @@ pub fn Parser(comptime Token: type) type {
 
             // Leo shortcut: Λ(a, j) defined → add representative directly.
             // Index into flat layout: leo_buf[j * nt_count + a].
+            //
+            // Note: we do NOT return here after adding the Leo chain item.
+            // Left-recursive items (e.g. T → T • * F) are waiting for A in
+            // the origin set but are NOT Leo triggers (A is not the last symbol).
+            // If we returned early, those items would never advance, breaking
+            // left-recursive grammars. Fall through to normal complete so that
+            // both the right-linear chain item AND any left-recursive advances
+            // are produced.
             const slot = @as(usize, j) * nt_count + a;
             if (slot < leo_buf.len) {
                 if (leo_buf[slot]) |top| {
@@ -582,7 +590,7 @@ pub fn Parser(comptime Token: type) type {
                         .comp_abs = chart.absoluteIdx(s, @intCast(idx)),
                         .next     = NO_LINK,
                     });
-                    return;
+                    // fall through to normal complete intentionally
                 }
             }
 
