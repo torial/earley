@@ -62,6 +62,7 @@ pub const EarleyItem = @import("Chart.zig").EarleyItem;
 
 pub const Parser = @import("Parser.zig").Parser;
 pub const ParseOutcome = @import("Parser.zig").ParseOutcome;
+pub const ParseResult = @import("ParseResult.zig").ParseResult;
 
 // Re-export limits for users who want to validate at comptime.
 pub const max_nonterminals = @import("Grammar.zig").max_nonterminals;
@@ -80,6 +81,7 @@ comptime {
     _ = @import("Nullable.zig");
     _ = @import("Chart.zig");
     _ = @import("Parser.zig");
+    _ = @import("ParseResult.zig");
     // Add more as they are implemented:
     // _ = @import("Parser.zig");
 }

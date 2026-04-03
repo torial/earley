@@ -63,6 +63,7 @@ const Grammar = @import("Grammar.zig").Grammar;
 const Nullable = @import("Nullable.zig").Nullable;
 const Chart = @import("Chart.zig").Chart;
 const EarleyItem = @import("Chart.zig").EarleyItem;
+const ParseResult = @import("ParseResult.zig").ParseResult;
 
 // ── ParseOutcome ──────────────────────────────────────────────────────────────
 
@@ -206,6 +207,22 @@ pub fn Parser(comptime Token: type) type {
             };
 
             return .{ .chart = chart, .accepted = accepted };
+        }
+
+        // ── parseResult convenience wrapper ───────────────────────────────
+
+        /// Parse `tokens` and return a `ParseResult` with full error info.
+        ///
+        /// This is the recommended entry point for most callers.  It runs the
+        /// same recogniser as `parse` and then computes expected-token
+        /// information from the chart.
+        ///
+        /// Use `parse` directly only when you need the raw `ParseOutcome`
+        /// (e.g. to pass to SPPF construction without the error-info overhead).
+        pub fn parseResult(self: Self, tokens: []const Token) !ParseResult(Token) {
+            const outcome = try self.parse(tokens);
+            // `from` takes ownership of outcome.chart — do not call outcome.deinit().
+            return ParseResult(Token).from(outcome, tokens, self.grammar, self.allocator);
         }
 
         // ── Predict ────────────────────────────────────────────────────────
