@@ -326,18 +326,66 @@ pub fn Sppf(comptime Token: type) type {
             // ── Entry point ────────────────────────────────────────────────
 
             fn build(self: *Extractor) !ParseTree(Token) {
-                const n: u32       = @intCast(self.tokens.len);
-                const final_set    = self.chart.getSet(n);
+                const n: u32    = @intCast(self.tokens.len);
+                const final_set = self.chart.getSet(n);
+
+                // When the grammar is unambiguous there is exactly one root
+                // candidate and this loop is trivial.  When ambiguous the start
+                // symbol may complete via several different rules (e.g.
+                // E → E '+' E and E → E '*' E for the same span), each producing
+                // a distinct item in the final set.  The selector must be applied
+                // here — not just inside bestLink — to choose which root item to
+                // start extraction from.
+                var best_abs:  ?u32 = null;
+                var best_pivot: u32 = 0;
+                var best_ri:   u16  = 0;
+
                 for (final_set, 0..) |item, rel| {
                     const rule = self.grammar.rules[item.rule_idx];
-                    if (rule.lhs    == self.grammar.start and
-                        item.dot    == rule.rhs_len        and
-                        item.origin == 0)
-                    {
-                        const abs_idx = self.chart.absoluteIdx(n, @intCast(rel));
-                        const root    = try self.extractComplete(abs_idx, n);
-                        return .{ .root = root, .allocator = self.allocator };
+                    if (rule.lhs    != self.grammar.start) continue;
+                    if (item.dot    != rule.rhs_len)        continue;
+                    if (item.origin != 0)                   continue;
+
+                    const abs_idx = self.chart.absoluteIdx(n, @intCast(rel));
+
+                    // The pivot for this root candidate: origin of its rightmost
+                    // nonterminal child.  Obtained from its first .complete link.
+                    // Falls back to 0 when the rule ends in a terminal (scan).
+                    const pivot: u32 = blk: {
+                        var it = self.chart.linksOf(abs_idx);
+                        while (it.next()) |lnk| {
+                            if (lnk.kind == .complete)
+                                break :blk self.chart.items.items[lnk.comp_abs].origin;
+                        }
+                        break :blk 0;
+                    };
+
+                    const replace = if (best_abs == null) true else switch (self.selector) {
+                        .left_assoc  => pivot > best_pivot,
+                        .right_assoc => pivot < best_pivot,
+                        .min_depth   => (n -| pivot) < (n -| best_pivot),
+                        .max_depth   => (n -| pivot) > (n -| best_pivot),
+                        .by_rule_priority => |prios| blk: {
+                            const p1: i32 = if (item.rule_idx < prios.len) prios[item.rule_idx] else 0;
+                            const p2: i32 = if (best_ri        < prios.len) prios[best_ri]        else 0;
+                            break :blk p1 > p2;
+                        },
+                        .custom => |f| f(
+                            PackedRef{ .rule_idx = item.rule_idx,  .pivot = pivot,      .span_start = 0, .span_end = n },
+                            PackedRef{ .rule_idx = best_ri,         .pivot = best_pivot, .span_start = 0, .span_end = n },
+                        ),
+                    };
+
+                    if (replace) {
+                        best_abs   = abs_idx;
+                        best_pivot = pivot;
+                        best_ri    = item.rule_idx;
                     }
+                }
+
+                if (best_abs) |abs_idx| {
+                    const root = try self.extractComplete(abs_idx, n);
+                    return .{ .root = root, .allocator = self.allocator };
                 }
                 return error.ParseFailed;
             }
