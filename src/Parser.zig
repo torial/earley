@@ -53,9 +53,9 @@
 //!
 //! ## What is NOT done here
 //!
-//! - Parse forest (SPPF) construction — step 6
-//! - Leo optimisation for right recursion — step 7
-//! - Error message rendering — step 5
+//! - Parse forest (SPPF) construction — step 6 ✓
+//! - Leo optimisation for right recursion — step 7 ✓ (see `recognize`)
+//! - Error message rendering — step 5 ✓ (see `ParseResult`)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -67,6 +67,11 @@ const EarleyLink = @import("Chart.zig").EarleyLink;
 const NO_LINK = @import("Chart.zig").NO_LINK;
 const noLink = @import("Chart.zig").noLink;
 const ParseResult = @import("ParseResult.zig").ParseResult;
+
+/// Per-set Leo memo: maps nonterminal index → representative (transitive) item.
+///
+/// Only used by `Parser.recognize`; `Parser.parse` does not touch this type.
+const LeoMap = std.AutoHashMapUnmanaged(u16, EarleyItem);
 
 // ── ParseOutcome ──────────────────────────────────────────────────────────────
 
@@ -228,6 +233,99 @@ pub fn Parser(comptime Token: type) type {
             return ParseResult(Token).from(outcome, tokens, self.grammar, self.allocator);
         }
 
+        // ── Leo recogniser ────────────────────────────────────────────────
+
+        /// Recognise `tokens` using Leo's right-recursion optimisation.
+        ///
+        /// ## What Leo does
+        ///
+        /// In the standard Earley complete step, completing nonterminal A at
+        /// set `i` scans the *entire* origin set `j` for items that were
+        /// waiting for A — O(|set j|) work.  For a right-recursive grammar
+        /// like `S → 'a' S | 'a'`, this accumulates to O(n²) total.
+        ///
+        /// Leo (1991) observes that when set `j` contains *exactly one* item
+        /// of the form `[B → α • A, k]` where A is the *last* symbol, the
+        /// completion is deterministic.  A *transitive (Leo) item* Λ(A, j) is
+        /// precomputed after each set, and when A later completes at set `i`,
+        /// the representative item is added directly — O(1) per completion —
+        /// making right-linear grammars O(n).
+        ///
+        /// ## API contract
+        ///
+        /// Returns `true` iff the input is in the grammar's language.
+        ///
+        /// **Limitations vs `parse`:**
+        ///   - Returns only a bool — no chart, no SPPF, no error positions.
+        ///   - Leo shortcuts bypass complete link recording, so `Sppf.buildTree`
+        ///     is not available for the result.
+        ///
+        /// Use `parse` (or `parseResult`) when you need parse trees or
+        /// structured error messages.  `recognize` is the right choice for
+        /// validation passes or batch acceptance testing.
+        pub fn recognize(self: Self, tokens: []const Token) !bool {
+            var chart = Chart.init(self.allocator);
+            defer chart.deinit();
+
+            // Leo table: one LeoMap per Earley set, grown alongside chart sets.
+            var leo = std.ArrayListUnmanaged(LeoMap){};
+            defer {
+                for (leo.items) |*m| m.deinit(self.allocator);
+                leo.deinit(self.allocator);
+            }
+
+            const n: u32 = @intCast(tokens.len);
+
+            // ── Seed set 0 ─────────────────────────────────────────────────
+            try chart.openSet();
+            try leo.append(self.allocator, .{});
+            for (self.grammar.rulesFor(self.grammar.start)) |rule_idx| {
+                _ = try chart.addToCurrentSet(.{
+                    .rule_idx = @intCast(rule_idx),
+                    .dot      = 0,
+                    .origin   = 0,
+                }, noLink());
+            }
+
+            // ── Main loop ──────────────────────────────────────────────────
+            var s: u32 = 0;
+            while (true) {
+                var idx: usize = 0;
+                while (idx < chart.getSet(s).len) : (idx += 1) {
+                    const item = chart.getSet(s)[idx];
+                    const rule = self.grammar.rules[item.rule_idx];
+                    if (item.dot < rule.rhs_len) {
+                        const sym = self.grammar.rhs(item.rule_idx)[item.dot];
+                        if (sym.is_terminal) {
+                            try self.scan(item, s, n, tokens, idx, &chart);
+                        } else {
+                            try self.predict(item, s, @intCast(sym.index), idx, &chart);
+                        }
+                    } else {
+                        try self.leoComplete(item, s, idx, &chart, leo.items);
+                    }
+                }
+
+                // Build Leo memos after the set is fully closed.
+                try self.buildLeoMemos(s, &chart, &leo);
+
+                if (s >= n) break;
+                try chart.openSet();
+                try leo.append(self.allocator, .{});
+                s += 1;
+            }
+
+            // ── Accept check ───────────────────────────────────────────────
+            for (chart.getSet(n)) |item| {
+                const rule = self.grammar.rules[item.rule_idx];
+                if (rule.lhs    == self.grammar.start and
+                    item.dot    == rule.rhs_len        and
+                    item.origin == 0)
+                    return true;
+            }
+            return false;
+        }
+
         // ── Predict ────────────────────────────────────────────────────────
 
         /// Called when the dot is before nonterminal `b` in `item` at set `s`.
@@ -367,6 +465,127 @@ pub fn Parser(comptime Token: type) type {
                         .next     = NO_LINK,
                     });
                 }
+            }
+        }
+        // ── Leo helpers (used only by recognize) ──────────────────────────
+
+        /// Complete step for `recognize`: consults Leo memos before falling
+        /// back to the normal O(|origin_set|) scan.
+        ///
+        /// When Λ(a, j) is defined in the Leo table, the representative item
+        /// is added to the current set directly and the method returns — O(1).
+        /// Otherwise the full origin-set scan runs as usual.
+        fn leoComplete(
+            self:  Self,
+            item:  EarleyItem,
+            s:     u32,
+            idx:   usize,
+            chart: *Chart,
+            leo:   []const LeoMap,
+        ) !void {
+            const a = self.grammar.rules[item.rule_idx].lhs;
+            const j = item.origin;
+
+            // Leo shortcut: Λ(a, j) defined → add representative directly.
+            if (j < leo.len) {
+                if (leo[j].get(a)) |top| {
+                    _ = try chart.addToCurrentSet(top, .{
+                        .kind     = .complete,
+                        .pred_abs = NO_LINK, // chain bypassed; no single predecessor
+                        .comp_abs = chart.absoluteIdx(s, @intCast(idx)),
+                        .next     = NO_LINK,
+                    });
+                    return;
+                }
+            }
+
+            // Normal complete: scan origin set for items waiting for a.
+            const origin_len = chart.getSet(j).len;
+            var pi: usize = 0;
+            while (pi < origin_len) : (pi += 1) {
+                const past      = chart.getSet(j)[pi];
+                const past_rule = self.grammar.rules[past.rule_idx];
+                if (past.dot >= past_rule.rhs_len) continue;
+                const next = self.grammar.rhs(past.rule_idx)[past.dot];
+                if (!next.is_terminal and next.index == a) {
+                    _ = try chart.addToCurrentSet(.{
+                        .rule_idx = past.rule_idx,
+                        .dot      = past.dot + 1,
+                        .origin   = past.origin,
+                    }, .{
+                        .kind     = .complete,
+                        .pred_abs = chart.absoluteIdx(j, @intCast(pi)),
+                        .comp_abs = chart.absoluteIdx(s, @intCast(idx)),
+                        .next     = NO_LINK,
+                    });
+                }
+            }
+        }
+
+        /// Build Leo transitive memos for set `s` after it is fully processed.
+        ///
+        /// For each nonterminal A: if set `s` contains exactly one active item
+        /// `[B → α • A, k]` where A is the *last* symbol of B's rule, define
+        /// the transitive item Λ(A, s):
+        ///
+        ///   - If Λ(B, k) already exists: Λ(A, s) = Λ(B, k)  (chain propagates)
+        ///   - Otherwise: Λ(A, s) = [B → α A •, k]             (direct advance)
+        ///
+        /// Two or more triggers for the same A mean the position is ambiguous
+        /// for A and Leo cannot safely shortcut it.
+        fn buildLeoMemos(
+            self:  Self,
+            s:     u32,
+            chart: *const Chart,
+            leo:   *std.ArrayListUnmanaged(LeoMap),
+        ) !void {
+            const set = chart.getSet(s);
+
+            // Count items per NT that has it as the rightmost symbol after the dot.
+            var counts: std.AutoHashMapUnmanaged(u16, u32)      = .{};
+            var triggers: std.AutoHashMapUnmanaged(u16, EarleyItem) = .{};
+            defer counts.deinit(self.allocator);
+            defer triggers.deinit(self.allocator);
+
+            for (set) |item| {
+                const rule = self.grammar.rules[item.rule_idx];
+                if (item.dot >= rule.rhs_len) continue;          // complete item
+                const sym = self.grammar.rhs(item.rule_idx)[item.dot];
+                if (sym.is_terminal) continue;                    // terminal after dot
+                if (item.dot + 1 != rule.rhs_len) continue;      // A must be last symbol
+
+                const a: u16 = @intCast(sym.index);
+                const r = try counts.getOrPut(self.allocator, a);
+                if (!r.found_existing) {
+                    r.value_ptr.* = 0;
+                    try triggers.put(self.allocator, a, item);
+                }
+                r.value_ptr.* += 1;
+            }
+
+            // Build Leo entries for NTs with exactly one trigger.
+            var it = counts.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.* != 1) continue;
+                const a       = kv.key_ptr.*;
+                const trigger = triggers.get(a).?;
+                const b: u16  = self.grammar.rules[trigger.rule_idx].lhs;
+                const k       = trigger.origin;
+
+                // Direct item: the advance of trigger past A.
+                const direct = EarleyItem{
+                    .rule_idx = trigger.rule_idx,
+                    .dot      = trigger.dot + 1,
+                    .origin   = trigger.origin,
+                };
+
+                // Λ(a, s) = Λ(b, k) if defined, else direct.
+                const top: EarleyItem = if (k < leo.items.len)
+                    leo.items[k].get(b) orelse direct
+                else
+                    direct;
+
+                try leo.items[s].put(self.allocator, a, top);
             }
         }
     };
@@ -680,4 +899,113 @@ test "parse: chart has correct number of sets for input length" {
     var r3 = try p.parse(&.{ .a, .a, .a });
     defer r3.deinit();
     try testing.expectEqual(@as(u32, 4), r3.chart.setCount());
+}
+
+// ── Test 8: Leo — right-recursive grammar ─────────────────────────────────────
+
+test "recognize: right-recursive grammar S → 'a' S | 'a'" {
+    // This is the canonical Leo test case.  Without Leo, the complete step at
+    // set n scans O(n) predecessors, giving O(n²) total.  With Leo, a single
+    // transitive item covers the whole chain: O(n).
+    //
+    // We verify correctness across several lengths; the performance gain is
+    // implicit (the test would be slow without Leo for large n).
+    //
+    // Token needs at least two variants (Grammar invariant); .b is unused.
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s    = try b.addNonterminal("S");
+            const ta   = Symbol.terminal(try b.addTerminal(.a));
+            const nt_s = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ ta, nt_s }); // S → a S
+            try b.addRule(s, &.{ta});          // S → a
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    // Single token
+    try testing.expect(try p.recognize(&.{.a}));
+    // Multiple tokens
+    try testing.expect(try p.recognize(&.{ .a, .a, .a }));
+    try testing.expect(try p.recognize(&.{ .a, .a, .a, .a, .a }));
+    // Empty input is not accepted (S requires at least one 'a')
+    try testing.expect(!try p.recognize(&.{}));
+}
+
+// ── Test 9: Leo — agrees with parse for left-recursive grammar ────────────────
+
+test "recognize: matches parse for left-recursive grammar" {
+    // Leo applies only to right-recursive positions; it must not interfere
+    // with left-recursive grammars.  Verify that recognize and parse agree.
+    //
+    // Grammar: S → S 'a' | 'a'   (left-recursive)
+    const Token = enum { a, b }; // .b unused; needed for Grammar's 2-variant invariant
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s    = try b.addNonterminal("S");
+            const ta   = Symbol.terminal(try b.addTerminal(.a));
+            const nt_s = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ nt_s, ta }); // S → S a
+            try b.addRule(s, &.{ta});          // S → a
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    const inputs = [_][]const Token{
+        &.{},
+        &.{.a},
+        &.{ .a, .a },
+        &.{ .a, .a, .a, .a },
+    };
+    for (inputs) |toks| {
+        var outcome = try p.parse(toks);
+        defer outcome.deinit();
+        const via_parse     = outcome.accepted;
+        const via_recognize = try p.recognize(toks);
+        try testing.expectEqual(via_parse, via_recognize);
+    }
+}
+
+// ── Test 10: Leo — agrees with parse for grammar with nullable NT ──────────────
+
+test "recognize: matches parse when grammar has nullable nonterminals" {
+    // Leo + AH must coexist correctly.  Grammar: S → 'a' A 'b',  A → ε
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s    = try b.addNonterminal("S");
+            const a_nt = try b.addNonterminal("A");
+            const ta   = Symbol.terminal(try b.addTerminal(.a));
+            const tb   = Symbol.terminal(try b.addTerminal(.b));
+            const nt_a = Symbol.nonterminal(a_nt);
+            try b.addRule(s, &.{ ta, nt_a, tb });
+            try b.addRule(a_nt, &.{});
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    const inputs = [_][]const Token{
+        &.{},
+        &.{ .a, .b },
+        &.{ .a, .a },
+        &.{ .a, .b, .b },
+    };
+    for (inputs) |toks| {
+        var outcome = try p.parse(toks);
+        defer outcome.deinit();
+        try testing.expectEqual(outcome.accepted, try p.recognize(toks));
+    }
 }
