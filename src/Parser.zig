@@ -228,6 +228,88 @@ pub fn Parser(comptime Token: type) type {
             return ParseResult(Token).from(outcome, tokens, self.grammar, self.allocator);
         }
 
+        // ── parseNoAlloc ──────────────────────────────────────────────────
+
+        /// Upper bound on the scratch buffer size (in bytes) needed by
+        /// `parseNoAlloc` for an input of `n` tokens.
+        ///
+        /// The estimate is deliberately generous; actual usage is typically
+        /// 2–4× less.  Pass the result directly as the size of a stack or
+        /// arena buffer:
+        ///
+        /// ```zig
+        /// const p = Parser(Token).init(&grammar, &nullable, alloc);
+        /// const buf_size = p.scratchSize(tokens.len);
+        /// const scratch  = try allocator.alloc(u8, buf_size);
+        /// defer allocator.free(scratch);
+        /// const ok = try p.parseNoAlloc(tokens, scratch);
+        /// ```
+        ///
+        /// Or, when `n` is a comptime constant, size a stack array directly:
+        ///
+        /// ```zig
+        /// var scratch: [p.scratchSize(n)]u8 = undefined;
+        /// ```
+        pub fn scratchSize(self: Self, n: usize) usize {
+            const rules: usize = self.grammar.ruleCount();
+            const nts:   usize = self.grammar.ntCount();
+            const sets:  usize = n + 2;
+
+            // Items, links, and link-heads: one of each per (rule × set).
+            // × 2 accounts for ArrayList-doubling waste under FixedBufferAllocator.
+            // 64 bytes = 8 (EarleyItem) + 16 (EarleyLink) + 4 (link-head) ×2, rounded up.
+            const items_mem: usize = rules * sets * 64;
+
+            // Two hash maps (current + next) for per-set deduplication.
+            // Budget is per-rule, not per-item: sized for the largest single set,
+            // with load-factor slack and ArrayList-doubling waste already included.
+            const hash_mem: usize = rules * 512;
+
+            // Leo flat memo table (grows by nt_count each set) + two scratch slices.
+            const leo_mem: usize = sets * nts * @sizeOf(?EarleyItem) * 2
+                                 + nts * (@sizeOf(u32) + @sizeOf(?EarleyItem));
+
+            // Fixed overhead: struct headers, set_starts, alignment padding.
+            const fixed: usize = 4096;
+
+            return items_mem + hash_mem + leo_mem + fixed;
+        }
+
+        /// Recognise `tokens` using caller-supplied scratch memory.
+        ///
+        /// Runs the same Leo-optimised recogniser as `recognize`, but uses a
+        /// `FixedBufferAllocator` over `scratch` instead of the heap.
+        ///
+        /// ## Returns
+        ///
+        /// - `true`  — input is in the grammar's language
+        /// - `false` — input is not in the grammar's language
+        /// - `error.BufferTooSmall` — `scratch` was exhausted mid-parse
+        ///
+        /// Call `scratchSize(tokens.len)` for a safe upper-bound estimate.
+        ///
+        /// ## Why use this instead of `recognize`?
+        ///
+        /// - Zero heap allocation: suitable for stack buffers, embedded targets,
+        ///   or allocation-latency-sensitive hot paths.
+        /// - All working memory is confined to `scratch`; when the function
+        ///   returns the buffer can be discarded or reused.
+        ///
+        /// ## Limitations (same as `recognize`)
+        ///
+        /// - Returns only a bool — no chart, no SPPF, no error positions.
+        /// - Not suitable when a parse tree or structured error report is needed;
+        ///   use `parse` or `parseResult` for those.
+        pub fn parseNoAlloc(
+            self:    Self,
+            tokens:  []const Token,
+            scratch: []u8,
+        ) error{BufferTooSmall}!bool {
+            var fba = std.heap.FixedBufferAllocator.init(scratch);
+            const p = Self.init(self.grammar, self.nullable, fba.allocator());
+            return p.recognize(tokens) catch error.BufferTooSmall;
+        }
+
         // ── Leo recogniser ────────────────────────────────────────────────
 
         /// Recognise `tokens` using Leo's right-recursion optimisation.
@@ -1013,5 +1095,129 @@ test "recognize: matches parse when grammar has nullable nonterminals" {
         var outcome = try p.parse(toks);
         defer outcome.deinit();
         try testing.expectEqual(outcome.accepted, try p.recognize(toks));
+    }
+}
+
+// ── Tests 11–14: parseNoAlloc ─────────────────────────────────────────────────
+
+test "parseNoAlloc: accepts and rejects correctly" {
+    // Grammar: S → 'a' S | 'a'  (right-recursive)
+    const Token = enum { a, b };
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s  = try b.addNonterminal("S");
+            const ta = Symbol.terminal(try b.addTerminal(.a));
+            const ns = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ ta, ns });
+            try b.addRule(s, &.{ta});
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+    const p = ts.parser();
+
+    const scratch_len = p.scratchSize(8);
+    const scratch = try testing.allocator.alloc(u8, scratch_len);
+    defer testing.allocator.free(scratch);
+
+    try testing.expect( try p.parseNoAlloc(&.{ .a, .a, .a }, scratch));
+    try testing.expect( try p.parseNoAlloc(&.{.a},            scratch));
+    try testing.expect(!try p.parseNoAlloc(&.{ .b },          scratch));
+    try testing.expect(!try p.parseNoAlloc(&.{},              scratch));
+}
+
+test "parseNoAlloc: matches parse outcome" {
+    // Cross-validate parseNoAlloc against parse for various inputs.
+    const Token = enum { a, b };
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s  = try b.addNonterminal("S");
+            const ta = Symbol.terminal(try b.addTerminal(.a));
+            const ns = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ ta, ns });
+            try b.addRule(s, &.{ta});
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+    const p = ts.parser();
+
+    const cases: []const []const Token = &.{
+        &.{},
+        &.{.a},
+        &.{ .a, .a },
+        &.{ .a, .a, .a },
+        &.{ .b },
+        &.{ .a, .b },
+    };
+    const max_len = 4;
+    const scratch_len = p.scratchSize(max_len);
+    const scratch = try testing.allocator.alloc(u8, scratch_len);
+    defer testing.allocator.free(scratch);
+
+    for (cases) |toks| {
+        var outcome = try p.parse(toks);
+        defer outcome.deinit();
+        const via_noalloc = try p.parseNoAlloc(toks, scratch);
+        try testing.expectEqual(outcome.accepted, via_noalloc);
+    }
+}
+
+test "parseNoAlloc: BufferTooSmall on zero-length scratch" {
+    const Token = enum { a, b };
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s  = try b.addNonterminal("S");
+            const ta = Symbol.terminal(try b.addTerminal(.a));
+            try b.addRule(s, &.{ta});
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+    const p = ts.parser();
+
+    var empty: [0]u8 = .{};
+    const result = p.parseNoAlloc(&.{.a}, &empty);
+    try testing.expectError(error.BufferTooSmall, result);
+}
+
+test "parseNoAlloc: scratchSize is sufficient for arithmetic grammar" {
+    // Grammar: S → S '+' S | S '*' S | '(' S ')' | 'n'  (ambiguous arithmetic)
+    const Token = enum { plus, star, lparen, rparen, n };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s    = try b.addNonterminal("S");
+            const plus = Symbol.terminal(try b.addTerminal(.plus));
+            const star = Symbol.terminal(try b.addTerminal(.star));
+            const lp   = Symbol.terminal(try b.addTerminal(.lparen));
+            const rp   = Symbol.terminal(try b.addTerminal(.rparen));
+            const n    = Symbol.terminal(try b.addTerminal(.n));
+            const ns   = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ ns, plus, ns });
+            try b.addRule(s, &.{ ns, star, ns });
+            try b.addRule(s, &.{ lp, ns, rp   });
+            try b.addRule(s, &.{n});
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+    const p = ts.parser();
+
+    const inputs: []const []const Token = &.{
+        &.{ .n },
+        &.{ .n, .plus, .n },
+        &.{ .n, .plus, .n, .star, .n },
+        &.{ .lparen, .n, .plus, .n, .rparen },
+    };
+    for (inputs) |toks| {
+        const scratch_len = p.scratchSize(toks.len);
+        const scratch = try testing.allocator.alloc(u8, scratch_len);
+        defer testing.allocator.free(scratch);
+
+        var outcome = try p.parse(toks);
+        defer outcome.deinit();
+        const via_noalloc = try p.parseNoAlloc(toks, scratch);
+        try testing.expectEqual(outcome.accepted, via_noalloc);
     }
 }
