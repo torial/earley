@@ -127,7 +127,7 @@ pub const EarleyItem = packed struct(u64) {
 /// ### Lifecycle
 ///
 /// ```zig
-/// var chart = Chart.ineItem(allocator);
+/// var chart = Chart.init(allocator);
 /// defer chart.deinit();
 ///
 /// try chart.openSet();                         // open set 0
@@ -180,7 +180,7 @@ pub const Chart = struct {
 
     // ── Lifecycle ──────────────────────────────────────────────────────────
 
-    pub fn ineItem(allocator: Allocator) Self {
+    pub fn init(allocator: Allocator) Self {
         return .{
             .items        = .{},
             .set_starts   = .{},
@@ -334,7 +334,7 @@ test "EarleyItem: eql and bits" {
 // ── Test 2: basic add and retrieval ──────────────────────────────────────────
 
 test "Chart: addToCurrentSet and getSet" {
-    var chart = Chart.ineItem(testing.allocator);
+    var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
@@ -350,7 +350,7 @@ test "Chart: addToCurrentSet and getSet" {
 // ── Test 3: deduplication within a set ───────────────────────────────────────
 
 test "Chart: duplicate items in one set are rejected" {
-    var chart = Chart.ineItem(testing.allocator);
+    var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet();
@@ -371,7 +371,7 @@ test "Chart: items added mid-walk are visible to the same loop" {
     // This is the core property the Earley algorithm depends on.
     // Predict/Complete add new items while we are already iterating the set.
     // The index-based loop must see those items on subsequent iterations.
-    var chart = Chart.ineItem(testing.allocator);
+    var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet();
@@ -392,7 +392,7 @@ test "Chart: items added mid-walk are visible to the same loop" {
 // ── Test 5: next-set staging and flushing ────────────────────────────────────
 
 test "Chart: addToNextSet items appear in the next set after openSet" {
-    var chart = Chart.ineItem(testing.allocator);
+    var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
@@ -419,7 +419,7 @@ test "Chart: Scan-staged items are already in current_hash after openSet" {
     // openSet() the Predictor also tries to add X, the add must be a no-op.
     // This matters for Aycock-Horspool spontaneous completion: the predictor
     // and the scanner can independently produce the same item.
-    var chart = Chart.ineItem(testing.allocator);
+    var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0
@@ -435,7 +435,7 @@ test "Chart: Scan-staged items are already in current_hash after openSet" {
 // ── Test 7: completed sets are sealed ────────────────────────────────────────
 
 test "Chart: past set slices are stable after openSet" {
-    var chart = Chart.ineItem(testing.allocator);
+    var chart = Chart.init(testing.allocator);
     defer chart.deinit();
 
     try chart.openSet(); // set 0

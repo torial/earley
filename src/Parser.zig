@@ -1,0 +1,639 @@
+//! Earley recogniser: the predict / scan / complete algorithm.
+//!
+//! ## What this module does
+//!
+//! Given a `Grammar` and a slice of input tokens, it fills an Earley `Chart`
+//! and reports whether the input is in the language defined by the grammar.
+//!
+//! This is the **recogniser** phase — it answers "yes or no" and preserves
+//! the chart for downstream use (error reporting in `ParseResult`, parse
+//! forest construction in `Sppf`).
+//!
+//! ## The three operations
+//!
+//! The algorithm fills the chart set-by-set, left to right.  At each set `s`
+//! it runs three operations on each item until no new items appear:
+//!
+//! **Predict** — item has a nonterminal B after the dot:
+//! `[A → α • B β, j]`
+//!
+//!   For every rule `B → γ`, add `[B → • γ, s]` to set `s`.
+//!
+//!   **Aycock-Horspool extension**: if B is nullable (can derive ε), also
+//!   add the spontaneous completion `[A → α B • β, j]` to set `s` immediately,
+//!   without consuming any input.  This fixes the known nullable-nonterminal
+//!   bug in Earley's original 1970 paper.
+//!
+//! **Scan** — item has a terminal `t` after the dot:
+//! `[A → α • t β, j]`
+//!
+//!   If the current input token matches `t`, stage
+//!   `[A → α t • β, j]` for set `s+1`.
+//!
+//! **Complete** — item has the dot at the end (full match):
+//! `[A → γ •, j]`
+//!
+//!   For every item `[B → α • A β, k]` in set `j`, add
+//!   `[B → α A • β, k]` to set `s`.
+//!
+//! ## Work-list semantics
+//!
+//! Predict and Complete can add new items to the current set while we are
+//! already iterating over it.  The index-based loop in `parse` picks these
+//! up automatically — there is no separate queue.  See `Chart.getSet` for
+//! the guarantee that makes this safe.
+//!
+//! ## Termination and correctness
+//!
+//! Termination is guaranteed: items are only ever added, never removed, and
+//! the `Chart` deduplicates additions.  Because there are finitely many
+//! distinct items per set (bounded by rules × positions × input length), the
+//! algorithm always halts.  The chart produced is exactly the one described
+//! by Earley (1970) with the Aycock-Horspool correction.
+//!
+//! ## What is NOT done here
+//!
+//! - Parse forest (SPPF) construction — step 6
+//! - Leo optimisation for right recursion — step 7
+//! - Error message rendering — step 5
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Grammar = @import("Grammar.zig").Grammar;
+const Nullable = @import("Nullable.zig").Nullable;
+const Chart = @import("Chart.zig").Chart;
+const EarleyItem = @import("Chart.zig").EarleyItem;
+
+// ── ParseOutcome ──────────────────────────────────────────────────────────────
+
+/// The result of a single `Parser.parse` call.
+///
+/// `accepted` is true iff the input is in the grammar's language.
+///
+/// `chart` holds the full Earley chart and is available for downstream
+/// phases (`ParseResult`, `Sppf`).  It is owned by this value; release
+/// with `deinit()`.
+pub const ParseOutcome = struct {
+    chart: Chart,
+
+    /// True iff the input was fully consumed and a complete start-rule item
+    /// with origin 0 is present in the final Earley set.
+    accepted: bool,
+
+    pub fn deinit(self: *ParseOutcome) void {
+        self.chart.deinit();
+    }
+};
+
+// ── Parser ────────────────────────────────────────────────────────────────────
+
+/// An Earley recogniser parameterised on a token type.
+///
+/// Holds references to a compiled `Grammar` and its precomputed `Nullable`
+/// information.  Both must outlive the `Parser`.
+///
+/// `Parser` itself is allocation-free between calls; all per-parse memory
+/// lives in the `Chart` returned inside `ParseOutcome`.
+///
+/// ### Usage
+///
+/// ```zig
+/// const p = Parser(MyToken).init(&grammar, &nullable, allocator);
+/// var outcome = try p.parse(tokens);
+/// defer outcome.deinit();
+/// if (outcome.accepted) { ... }
+/// ```
+pub fn Parser(comptime Token: type) type {
+    return struct {
+        const Self = @This();
+
+        grammar:   *const Grammar(Token),
+        nullable:  *const Nullable(Token),
+        allocator: Allocator,
+
+        // ── Lifecycle ──────────────────────────────────────────────────────
+
+        pub fn init(
+            grammar:   *const Grammar(Token),
+            nullable:  *const Nullable(Token),
+            allocator: Allocator,
+        ) Self {
+            return .{
+                .grammar   = grammar,
+                .nullable  = nullable,
+                .allocator = allocator,
+            };
+        }
+
+        // ── Parse ──────────────────────────────────────────────────────────
+
+        /// Recognise `tokens` against the grammar.
+        ///
+        /// Allocates and fills an Earley chart.  The chart is returned inside
+        /// `ParseOutcome` and must be freed by the caller via `.deinit()`.
+        ///
+        /// Returns `error.OutOfMemory` if allocation fails; all other errors
+        /// are encoding into `ParseOutcome.accepted == false`.
+        pub fn parse(self: Self, tokens: []const Token) !ParseOutcome {
+            var chart = Chart.init(self.allocator);
+            errdefer chart.deinit();
+
+            const n: u32 = @intCast(tokens.len);
+
+            // ── Seed set 0 with the start-symbol rules ─────────────────────
+            //
+            // Every rule whose LHS is the start symbol becomes an initial item
+            // with the dot at position 0 and origin 0.
+
+            try chart.openSet(); // set 0
+            for (self.grammar.rulesFor(self.grammar.start)) |rule_idx| {
+                _ = try chart.addToCurrentSet(.{
+                    .rule_idx = @intCast(rule_idx),
+                    .dot      = 0,
+                    .origin   = 0,
+                });
+            }
+
+            // ── Main loop: process sets 0 … n ──────────────────────────────
+            //
+            // We process each set with an index-based work-list: `idx` starts
+            // at 0 and walks forward.  Predict and Complete append to the
+            // current set; because `chart.getSet(s)` is a live slice into the
+            // flat items array, items added mid-walk are automatically visible
+            // when `idx` reaches them.  See Chart.getSet for the invariant.
+
+            var s: u32 = 0;
+            while (true) {
+                var idx: usize = 0;
+                while (idx < chart.getSet(s).len) : (idx += 1) {
+                    const item = chart.getSet(s)[idx]; // copied by value — safe through realloc
+                    const rule = self.grammar.rules[item.rule_idx];
+
+                    if (item.dot < rule.rhs_len) {
+                        // Active item: dot is before some symbol.
+                        const sym = self.grammar.rhs(item.rule_idx)[item.dot];
+                        if (sym.is_terminal) {
+                            try self.scan(item, s, n, tokens, &chart);
+                        } else {
+                            try self.predict(item, s, @intCast(sym.index), &chart);
+                        }
+                    } else {
+                        // Complete item: dot is past the last symbol.
+                        try self.complete(item, s, &chart);
+                    }
+                }
+
+                if (s >= n) break; // processed the final set — done
+                try chart.openSet();
+                s += 1;
+            }
+
+            // ── Accept check ───────────────────────────────────────────────
+            //
+            // The input is accepted iff set n contains a complete item for the
+            // start symbol with origin 0 — meaning the entire input was
+            // consumed by a derivation from the start.
+
+            const accepted = blk: {
+                for (chart.getSet(n)) |item| {
+                    const rule = self.grammar.rules[item.rule_idx];
+                    if (rule.lhs        == self.grammar.start and
+                        item.dot        == rule.rhs_len        and
+                        item.origin     == 0)
+                        break :blk true;
+                }
+                break :blk false;
+            };
+
+            return .{ .chart = chart, .accepted = accepted };
+        }
+
+        // ── Predict ────────────────────────────────────────────────────────
+
+        /// Called when the dot is before nonterminal `b` in `item` at set `s`.
+        ///
+        /// Adds a fresh item (dot at 0, origin s) for every rule whose LHS
+        /// is `b`.
+        ///
+        /// **Aycock-Horspool spontaneous completion**: if `b` is nullable, also
+        /// advances the dot past `b` in `item` itself and adds the result to
+        /// the current set.  This handles the case where `b` derives ε —
+        /// normally that derivation would require a Complete step, but here we
+        /// inject it immediately so the chart algorithm sees the advanced item
+        /// without waiting for a later round.
+        fn predict(
+            self:  Self,
+            item:  EarleyItem,
+            s:     u32,
+            b:     u16,
+            chart: *Chart,
+        ) !void {
+            // Add seed items for every rule with LHS = b.
+            for (self.grammar.rulesFor(b)) |rule_idx| {
+                _ = try chart.addToCurrentSet(.{
+                    .rule_idx = @intCast(rule_idx),
+                    .dot      = 0,
+                    .origin   = s,
+                });
+            }
+
+            // AH spontaneous completion: if b can derive ε, advance past it.
+            if (self.nullable.isNtNullable(b)) {
+                _ = try chart.addToCurrentSet(.{
+                    .rule_idx = item.rule_idx,
+                    .dot      = item.dot + 1, // safe: item.dot < rhs_len ≤ 255
+                    .origin   = item.origin,
+                });
+            }
+        }
+
+        // ── Scan ───────────────────────────────────────────────────────────
+
+        /// Called when the dot is before a terminal in `item` at set `s`.
+        ///
+        /// If `s < n` (there is a next token) and `tokens[s]` matches the
+        /// terminal, stages the advanced item for set `s + 1`.
+        ///
+        /// Items that fail to scan are simply dropped — the corresponding
+        /// set will be empty (or sparser), which causes the accept check to
+        /// fail.
+        fn scan(
+            self:   Self,
+            item:   EarleyItem,
+            s:      u32,
+            n:      usize,
+            tokens: []const Token,
+            chart:  *Chart,
+        ) !void {
+            if (s >= n) return; // no token to consume
+            const sym = self.grammar.rhs(item.rule_idx)[item.dot];
+            if (self.grammar.matchesTerminal(sym, tokens[s])) {
+                _ = try chart.addToNextSet(.{
+                    .rule_idx = item.rule_idx,
+                    .dot      = item.dot + 1, // safe: item.dot < rhs_len ≤ 255
+                    .origin   = item.origin,
+                });
+            }
+        }
+
+        // ── Complete ───────────────────────────────────────────────────────
+
+        /// Called when `item`'s dot is at the end (a complete match of `item`'s
+        /// rule) at set `s`.
+        ///
+        /// Looks in set `item.origin` for every item that was waiting for the
+        /// nonterminal completed by `item`, and advances their dots into the
+        /// current set `s`.
+        ///
+        /// The origin-set length is **snapshotted** at the start of the call.
+        /// Any items added to `s` during this call are not processed by the
+        /// inner loop here — the outer work-list loop in `parse` will pick them
+        /// up.  This keeps the inner loop semantics simple and prevents the
+        /// inner loop from redundantly re-checking items that the outer loop
+        /// will handle anyway.
+        fn complete(
+            self:  Self,
+            item:  EarleyItem,
+            s:     u32,
+            chart: *Chart,
+        ) !void {
+            _ = s; // used only to clarify intent; items go to chart's current set
+            const a            = self.grammar.rules[item.rule_idx].lhs;
+            const origin_len   = chart.getSet(item.origin).len; // snapshot
+
+            var pi: usize = 0;
+            while (pi < origin_len) : (pi += 1) {
+                // Re-fetch the slice each iteration: items in the current set may
+                // have caused a realloc of the flat buffer between calls to
+                // addToCurrentSet.  Because we re-fetch, we always use the live
+                // pointer.  `past` is copied by value, so it is safe across the
+                // addToCurrentSet call below.
+                const past      = chart.getSet(item.origin)[pi];
+                const past_rule = self.grammar.rules[past.rule_idx];
+
+                // Skip items whose dot is already at the end.
+                if (past.dot >= past_rule.rhs_len) continue;
+
+                // Check whether the symbol after the dot is nonterminal a.
+                const next = self.grammar.rhs(past.rule_idx)[past.dot];
+                if (!next.is_terminal and next.index == a) {
+                    _ = try chart.addToCurrentSet(.{
+                        .rule_idx = past.rule_idx,
+                        .dot      = past.dot + 1, // safe: past.dot < rhs_len ≤ 255
+                        .origin   = past.origin,
+                    });
+                }
+            }
+        }
+    };
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+//
+// Each test targets a specific parsing pattern.  The grammar is built inline
+// using GrammarBuilder; nullable information is computed with computeNullable.
+
+const testing          = std.testing;
+const GrammarBuilder   = @import("Grammar.zig").GrammarBuilder;
+const Symbol           = @import("Grammar.zig").Symbol;
+const computeNullable  = @import("Nullable.zig").compute;
+
+// Helpers ─────────────────────────────────────────────────────────────────────
+
+/// Bundles a Grammar and its Nullable info for a test.
+fn TestSetup(comptime Token: type) type {
+    return struct {
+        grammar:  Grammar(Token),
+        nullable: Nullable(Token),
+
+        fn deinit(self: *@This()) void {
+            self.grammar.deinit(testing.allocator);
+            self.nullable.deinit(testing.allocator);
+        }
+
+        fn parser(self: *const @This()) Parser(Token) {
+            return Parser(Token).init(&self.grammar, &self.nullable, testing.allocator);
+        }
+    };
+}
+
+/// Build a grammar and compute its nullable info in one call.
+fn setup(
+    comptime Token: type,
+    build_fn: fn (*GrammarBuilder(Token)) anyerror!u16,
+) !TestSetup(Token) {
+    var b = GrammarBuilder(Token).init(testing.allocator);
+    defer b.deinit();
+    const start  = try build_fn(&b);
+    var grammar  = try b.compile(start, testing.allocator);
+    errdefer grammar.deinit(testing.allocator);
+    const nullable = try computeNullable(Token, grammar, testing.allocator);
+    return .{ .grammar = grammar, .nullable = nullable };
+}
+
+// ── Test 1: single terminal ───────────────────────────────────────────────────
+
+test "parse: single terminal — accept and reject" {
+    // Grammar: S → 'a'
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s  = try b.addNonterminal("S");
+            const ta = Symbol.terminal(try b.addTerminal(.a));
+            try b.addRule(s, &.{ta});
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    var r_accept = try p.parse(&.{.a});
+    defer r_accept.deinit();
+    try testing.expect(r_accept.accepted);
+
+    var r_wrong = try p.parse(&.{.b}); // wrong token
+    defer r_wrong.deinit();
+    try testing.expect(!r_wrong.accepted);
+
+    var r_empty = try p.parse(&.{}); // no input
+    defer r_empty.deinit();
+    try testing.expect(!r_empty.accepted);
+
+    var r_extra = try p.parse(&.{ .a, .a }); // too many tokens
+    defer r_extra.deinit();
+    try testing.expect(!r_extra.accepted);
+}
+
+// ── Test 2: sequence ──────────────────────────────────────────────────────────
+
+test "parse: sequence — multi-token strict match" {
+    // Grammar: S → 'a' 'b'
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s  = try b.addNonterminal("S");
+            const ta = Symbol.terminal(try b.addTerminal(.a));
+            const tb = Symbol.terminal(try b.addTerminal(.b));
+            try b.addRule(s, &.{ ta, tb });
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    var r_ok = try p.parse(&.{ .a, .b });
+    defer r_ok.deinit();
+    try testing.expect(r_ok.accepted);
+
+    var r_short = try p.parse(&.{.a});
+    defer r_short.deinit();
+    try testing.expect(!r_short.accepted);
+
+    var r_swap = try p.parse(&.{ .b, .a });
+    defer r_swap.deinit();
+    try testing.expect(!r_swap.accepted);
+}
+
+// ── Test 3: left recursion ────────────────────────────────────────────────────
+
+test "parse: left recursion — S → S 'a' | 'a'" {
+    // Left-recursive grammars are the classic strength of Earley parsers —
+    // they handle these natively, where LL parsers loop and LR parsers require
+    // careful table construction.  This grammar accepts one or more 'a' tokens.
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s   = try b.addNonterminal("S");
+            const ta  = Symbol.terminal(try b.addTerminal(.a));
+            const nt_s = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ nt_s, ta }); // S → S a
+            try b.addRule(s, &.{ta});          // S → a
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    var r1 = try p.parse(&.{.a});
+    defer r1.deinit();
+    try testing.expect(r1.accepted);
+
+    var r3 = try p.parse(&.{ .a, .a, .a });
+    defer r3.deinit();
+    try testing.expect(r3.accepted);
+
+    var r_empty = try p.parse(&.{});
+    defer r_empty.deinit();
+    try testing.expect(!r_empty.accepted);
+
+    var r_wrong = try p.parse(&.{.b});
+    defer r_wrong.deinit();
+    try testing.expect(!r_wrong.accepted);
+}
+
+// ── Test 4: nullable start symbol ────────────────────────────────────────────
+
+test "parse: empty input accepted when start is nullable" {
+    // Grammar: S → ε | 'x'
+    // S can derive ε, so the empty token sequence is valid.
+    const Token = enum { x, y };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s  = try b.addNonterminal("S");
+            const tx = Symbol.terminal(try b.addTerminal(.x));
+            try b.addRule(s, &.{tx}); // S → x
+            try b.addRule(s, &.{});   // S → ε
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    var r_empty = try p.parse(&.{});
+    defer r_empty.deinit();
+    try testing.expect(r_empty.accepted);
+
+    var r_x = try p.parse(&.{.x});
+    defer r_x.deinit();
+    try testing.expect(r_x.accepted);
+
+    var r_y = try p.parse(&.{.y});
+    defer r_y.deinit();
+    try testing.expect(!r_y.accepted);
+}
+
+// ── Test 5: Aycock-Horspool — nullable in the middle of a RHS ─────────────────
+
+test "parse: AH fix — nullable nonterminal in middle of RHS" {
+    // Grammar:  S → 'a' A 'b'
+    //           A → ε
+    //
+    // A is nullable, so S can match the two-token sequence 'a' 'b'.
+    // This is the canonical Aycock-Horspool test case: the bug in Earley's
+    // original algorithm causes a and b to be handled incorrectly when a
+    // nullable nonterminal appears between two terminals.
+    //
+    // With the AH fix (spontaneous completion on predict), the item
+    // [S → 'a' A • 'b', 0] is injected immediately when A is predicted,
+    // allowing the scanner to advance past 'b'.
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s    = try b.addNonterminal("S");
+            const aa   = try b.addNonterminal("A");
+            const ta   = Symbol.terminal(try b.addTerminal(.a));
+            const tb   = Symbol.terminal(try b.addTerminal(.b));
+            const nt_a = Symbol.nonterminal(aa);
+            try b.addRule(s, &.{ ta, nt_a, tb }); // S → a A b
+            try b.addRule(aa, &.{});               // A → ε
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    var r_ok = try p.parse(&.{ .a, .b });
+    defer r_ok.deinit();
+    try testing.expect(r_ok.accepted); // the core AH test
+
+    var r_extra = try p.parse(&.{ .a, .a, .b }); // three tokens — A can't consume '.a'
+    defer r_extra.deinit();
+    try testing.expect(!r_extra.accepted);
+
+    var r_short = try p.parse(&.{.a});
+    defer r_short.deinit();
+    try testing.expect(!r_short.accepted);
+}
+
+// ── Test 6: arithmetic expression grammar ────────────────────────────────────
+
+test "parse: arithmetic expression — left-recursive, multi-rule" {
+    // Grammar:
+    //   Expr   → Expr '+' Term   (left-recursive addition)
+    //   Expr   → Term
+    //   Term   → 'n'             (a number literal)
+    //
+    // This exercises all three operations together and validates that left
+    // recursion and multi-token parsing work end-to-end.
+    const Token = enum { n, plus };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const expr  = try b.addNonterminal("Expr");
+            const term  = try b.addNonterminal("Term");
+            const t_n   = Symbol.terminal(try b.addTerminal(.n));
+            const t_plus = Symbol.terminal(try b.addTerminal(.plus));
+            const nt_expr = Symbol.nonterminal(expr);
+            const nt_term = Symbol.nonterminal(term);
+            try b.addRule(expr, &.{ nt_expr, t_plus, nt_term }); // Expr → Expr + Term
+            try b.addRule(expr, &.{nt_term});                     // Expr → Term
+            try b.addRule(term, &.{t_n});                         // Term → n
+            return expr;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    var r_n = try p.parse(&.{.n});
+    defer r_n.deinit();
+    try testing.expect(r_n.accepted); // just a number
+
+    var r_sum = try p.parse(&.{ .n, .plus, .n });
+    defer r_sum.deinit();
+    try testing.expect(r_sum.accepted); // n + n
+
+    var r_chain = try p.parse(&.{ .n, .plus, .n, .plus, .n });
+    defer r_chain.deinit();
+    try testing.expect(r_chain.accepted); // n + n + n (left associative)
+
+    var r_trailing = try p.parse(&.{ .n, .plus }); // incomplete
+    defer r_trailing.deinit();
+    try testing.expect(!r_trailing.accepted);
+
+    var r_op_only = try p.parse(&.{.plus});
+    defer r_op_only.deinit();
+    try testing.expect(!r_op_only.accepted);
+}
+
+// ── Test 7: chart structure sanity ───────────────────────────────────────────
+
+test "parse: chart has correct number of sets for input length" {
+    // After a parse of n tokens, the chart should contain n+1 sets
+    // (set 0 before any token, up to set n after the last token).
+    const Token = enum { a, b };
+
+    var ts = try setup(Token, struct {
+        fn build(b: *GrammarBuilder(Token)) !u16 {
+            const s   = try b.addNonterminal("S");
+            const ta  = Symbol.terminal(try b.addTerminal(.a));
+            const nt_s = Symbol.nonterminal(s);
+            try b.addRule(s, &.{ nt_s, ta }); // S → S a
+            try b.addRule(s, &.{ta});          // S → a
+            return s;
+        }
+    }.build);
+    defer ts.deinit();
+
+    const p = ts.parser();
+
+    // 0 tokens → 1 set (set 0 only)
+    var r0 = try p.parse(&.{});
+    defer r0.deinit();
+    try testing.expectEqual(@as(u32, 1), r0.chart.setCount());
+
+    // 3 tokens → 4 sets (sets 0..3)
+    var r3 = try p.parse(&.{ .a, .a, .a });
+    defer r3.deinit();
+    try testing.expectEqual(@as(u32, 4), r3.chart.setCount());
+}
