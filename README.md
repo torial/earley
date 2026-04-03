@@ -37,71 +37,98 @@ get, which means:
   as written.
 
 The tradeoff is O(n³) worst-case time for highly ambiguous grammars. In
-practice, programming language grammars are unambiguous, and this
-implementation's Leo optimization makes right-recursive rules O(n).
-
-## Status
-
-| Step | Module | Status |
-|------|--------|--------|
-| 1 | `Grammar` — data types, `GrammarBuilder` | ✅ complete |
-| 2 | `Nullable` — Aycock-Horspool ε preprocessing | ✅ complete |
-| 3 | `Chart` — Earley item storage, flat hash set | 🔲 next |
-| 4 | `Parser` — recogniser (predict/scan/complete) | 🔲 |
-| 5 | `ParseResult` — error collection and rendering | 🔲 |
-| 6 | `Sppf` — full parse forest construction | 🔲 |
-| 7 | Leo optimisation — O(n) right recursion | 🔲 |
-| 8 | Comptime grammar DSL | 🔲 |
-| 9 | `parseNoAlloc` — allocation-free fast path | 🔲 |
-| 10 | Examples | 🔲 |
+practice, programming language grammars are nearly always unambiguous, and
+the Earley algorithm degrades gracefully.
 
 ## Quick start
 
+Two ways to define a grammar: a **comptime DSL** (zero runtime cost, enum-backed)
+or a **runtime builder** (heap-allocated, useful when the grammar is constructed
+dynamically).
+
+### Comptime grammar (recommended for static grammars)
+
 ```zig
+const std    = @import("std");
 const earley = @import("earley");
 
-const Token = enum { plus, star, lparen, rparen, number };
+const Token = enum { plus, minus, star, slash, lparen, rparen, num };
+const NT    = enum { Sum, Product, Factor };
+
+const grammar = earley.defineGrammar(Token, NT, .Sum, &.{
+    .{ .lhs = .Sum,     .rhs = &.{ .{ .nt = .Sum     }, .{ .t = .plus  }, .{ .nt = .Product } } },
+    .{ .lhs = .Sum,     .rhs = &.{ .{ .nt = .Sum     }, .{ .t = .minus }, .{ .nt = .Product } } },
+    .{ .lhs = .Sum,     .rhs = &.{ .{ .nt = .Product }                                       } },
+    .{ .lhs = .Product, .rhs = &.{ .{ .nt = .Product }, .{ .t = .star  }, .{ .nt = .Factor  } } },
+    .{ .lhs = .Product, .rhs = &.{ .{ .nt = .Product }, .{ .t = .slash }, .{ .nt = .Factor  } } },
+    .{ .lhs = .Product, .rhs = &.{ .{ .nt = .Factor  }                                       } },
+    .{ .lhs = .Factor,  .rhs = &.{ .{ .t = .lparen   }, .{ .nt = .Sum  }, .{ .t = .rparen   } } },
+    .{ .lhs = .Factor,  .rhs = &.{ .{ .t = .num      }                                       } },
+});
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const alloc = gpa.allocator();
 
-    // 1. Define a grammar
-    var b = earley.GrammarBuilder(Token).init(allocator);
-    defer b.deinit();
+    var nullable = try earley.computeNullable(Token, grammar, alloc);
+    defer nullable.deinit(alloc);
 
-    const sum     = try b.addNonterminal("Sum");
-    const product = try b.addNonterminal("Product");
-    const factor  = try b.addNonterminal("Factor");
+    const parser = earley.Parser(Token).init(&grammar, &nullable, alloc);
 
-    const t_plus  = earley.Symbol.terminal(try b.addTerminal(.plus));
-    const t_star  = earley.Symbol.terminal(try b.addTerminal(.star));
-    const t_lp    = earley.Symbol.terminal(try b.addTerminal(.lparen));
-    const t_rp    = earley.Symbol.terminal(try b.addTerminal(.rparen));
-    const t_num   = earley.Symbol.terminal(try b.addTerminal(.number));
+    const tokens = [_]Token{ .num, .plus, .num, .star, .num };
+    var result = try parser.parseResult(&tokens);
+    defer result.deinit();
 
-    const nt_sum  = earley.Symbol.nonterminal(sum);
-    const nt_prod = earley.Symbol.nonterminal(product);
-    const nt_fac  = earley.Symbol.nonterminal(factor);
-
-    try b.addRule(sum,     &.{ nt_sum, t_plus, nt_prod }); // Sum → Sum + Product
-    try b.addRule(sum,     &.{ nt_prod });                  // Sum → Product
-    try b.addRule(product, &.{ nt_prod, t_star, nt_fac });  // Product → Product * Factor
-    try b.addRule(product, &.{ nt_fac });                   // Product → Factor
-    try b.addRule(factor,  &.{ t_lp, nt_sum, t_rp });       // Factor → ( Sum )
-    try b.addRule(factor,  &.{ t_num });                     // Factor → number
-
-    var grammar = try b.compile(sum, allocator);
-    defer grammar.deinit(allocator);
-
-    // 2. Parse (coming in step 4)
-    // var parser = earley.Parser(Token).init(allocator, &grammar);
-    // defer parser.deinit();
-    // const result = try parser.parse(&.{ .number, .plus, .number });
-    // defer result.deinit();
+    if (result.isSuccess()) {
+        const sppf = earley.Sppf(Token).init(&result.chart, &grammar, &tokens);
+        var tree = try sppf.buildTree(.left_assoc, alloc);
+        defer tree.deinit();
+        // ... walk tree.root ...
+    } else {
+        // result.format(writer) prints a human-readable error
+    }
 }
 ```
+
+### Runtime grammar builder
+
+```zig
+var b = earley.GrammarBuilder(Token).init(alloc);
+defer b.deinit();
+
+const sum     = try b.addNonterminal("Sum");
+const product = try b.addNonterminal("Product");
+
+const t_plus = earley.Symbol.terminal(try b.addTerminal(.plus));
+const nt_sum = earley.Symbol.nonterminal(sum);
+// ... add more symbols and rules ...
+
+var grammar = try b.compile(sum, alloc);
+defer grammar.deinit(alloc);
+```
+
+## Building and running
+
+```sh
+zig build              # build everything
+zig build test         # run all tests
+zig build example-arithmetic   # run the arithmetic example
+zig build example-json         # run the JSON validator example
+zig build example-ambiguous    # run the ambiguous grammar example
+zig build example-repl         # run the interactive REPL
+```
+
+## Examples
+
+Four self-contained examples in `examples/`:
+
+| Example | Demonstrates |
+|---------|-------------|
+| `arithmetic` | `defineGrammar`, parse tree via `Sppf`, error messages |
+| `json` | Runtime `GrammarBuilder`, left-recursive rules |
+| `ambiguous` | `isAmbiguous`, `left_assoc` vs `right_assoc` tree extraction |
+| `repl` | `parseNoAlloc` fast path, parser reuse across many inputs |
 
 ## Adding as a dependency
 
@@ -119,35 +146,102 @@ const earley = b.dependency("earley", .{
 exe.root_module.addImport("earley", earley.module("earley"));
 ```
 
-## Algorithm
+## API overview
 
-This library implements the full algorithm stack for correct, efficient
-parsing of arbitrary context-free grammars:
+### Grammar construction
 
-### Aycock-Horspool nullable preprocessing (step 2)
+| Symbol | Description |
+|--------|-------------|
+| `defineGrammar(Token, NT, start, rules)` | Comptime grammar from enum types — zero runtime cost |
+| `GrammarBuilder(Token)` | Runtime grammar builder |
+| `Grammar(Token)` | Compiled grammar (owns its memory unless comptime-backed) |
+| `computeNullable(Token, grammar, alloc)` | Compute nullable set (required before parsing) |
 
-Earley's original 1970 paper has a known bug with **nullable nonterminals**
-— rules that can derive the empty string (e.g. `A → ε`, or `A → B C` where
-both B and C are nullable). The naive fix breaks subtle cases; the
-Aycock-Horspool (2002) solution computes the complete nullable set at grammar
-compilation time and injects "spontaneous completion" items during prediction,
-making the runtime chart algorithm correct without special cases.
+### Parsing
 
-### Leo optimisation (step 7)
+| Symbol | Description |
+|--------|-------------|
+| `Parser(Token).init(grammar, nullable, alloc)` | Create a parser |
+| `parser.parseResult(tokens)` | Parse and return structured result with error info |
+| `parser.parse(tokens)` | Parse and return raw outcome + chart |
+| `parser.recognize(tokens)` | Boolean accept/reject, discards chart |
+| `parser.parseNoAlloc(tokens, scratch)` | Boolean accept/reject using caller-supplied buffer |
+| `parser.scratchSize(n)` | Upper bound on scratch buffer size for `n` tokens |
 
-Right-recursive grammars — where a rule's last symbol refers back to its own
-LHS, like `List → Item List | ε` — cause the Earley completer to produce
-O(n²) items. Leo (1991) detects this pattern and replaces the cascade with a
-single transitive pointer, restoring O(n) time. The optimisation is invisible
-to library users.
+### Results and error reporting
 
-### SPPF — Shared Packed Parse Forest (step 6)
+`ParseResult` reports the furthest position reached and the set of expected
+tokens at that position:
+
+```zig
+var result = try parser.parseResult(tokens);
+defer result.deinit();
+
+if (result.isSuccess()) {
+    // result.chart is available for SPPF construction
+} else {
+    try result.format(writer); // "parse error at position 3: expected .plus or .num, found .rparen"
+}
+```
+
+### Parse trees (SPPF)
+
+```zig
+const sppf = earley.Sppf(Token).init(&result.chart, &grammar, tokens);
+
+// Ambiguity detection
+if (sppf.isAmbiguous()) { ... }
+
+// Tree extraction — pick a derivation when the grammar is ambiguous
+var tree = try sppf.buildTree(.left_assoc, alloc);
+defer tree.deinit();
+```
+
+`TreeSelector` variants:
+
+| Variant | Effect |
+|---------|--------|
+| `.left_assoc` | Larger split pivot — left-leaning tree |
+| `.right_assoc` | Smaller split pivot — right-leaning tree |
+| `.min_depth` | Prefer shallower right subtrees |
+| `.max_depth` | Prefer deeper right subtrees |
+| `.by_rule_priority` | User-supplied `[]const i32` priority table |
+| `.custom` | User-supplied comparator function |
+
+`TreeNode` is a tagged union: `.inner` (nonterminal), `.leaf` (terminal), or
+`.epsilon` (nonterminal that derived ε).
+
+### Zero-allocation fast path
+
+For validation hot paths where no error message or tree is needed:
+
+```zig
+const scratch = try alloc.alloc(u8, parser.scratchSize(max_tokens));
+defer alloc.free(scratch);
+
+const ok = try parser.parseNoAlloc(tokens, scratch);
+// error.BufferTooSmall if scratch was too small (increase via scratchSize)
+```
+
+`scratchSize` returns a conservative upper bound; actual usage is typically
+2–4× less.
+
+## Algorithm notes
+
+### Aycock-Horspool nullable preprocessing
+
+Earley's original 1970 algorithm has a known correctness bug with nullable
+nonterminals — rules that can derive the empty string. The Aycock-Horspool
+(2002) fix computes the complete nullable set at grammar construction time and
+injects spontaneous completion items during prediction. This is invisible to
+library users: grammars with ε-rules just work.
+
+### SPPF — Shared Packed Parse Forest
 
 Rather than discarding ambiguity by picking one parse arbitrarily, the parser
-builds a **Shared Packed Parse Forest**: a single compact structure that
-encodes every valid parse tree. For unambiguous grammars this degenerates to
-a single tree at no extra cost. For ambiguous grammars it avoids exponential
-blowup while preserving all information.
+records every derivation in the Earley chart's link chains. `Sppf` wraps a
+finished chart and reconstructs concrete trees on demand. For unambiguous
+grammars this degenerates to a single tree at no extra cost.
 
 ## Limits
 
@@ -158,12 +252,12 @@ blowup while preserving all information.
 | Symbols per RHS | 255 |
 | Input length | 4 294 967 295 tokens |
 
-These are checked at comptime (when using the comptime DSL) or at runtime
+These are checked at comptime (when using `defineGrammar`) or at runtime
 (when using `GrammarBuilder`).
 
 ## Requirements
 
-- Zig ≥ 0.15.0
+- Zig 0.15.x
 - Zero external dependencies
 
 ## License
