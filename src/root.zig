@@ -64,9 +64,11 @@ pub const Parser = @import("Parser.zig").Parser;
 pub const ParseOutcome = @import("Parser.zig").ParseOutcome;
 pub const ParseResult = @import("ParseResult.zig").ParseResult;
 
-pub const GrammarSym  = @import("define.zig").GrammarSym;
-pub const GrammarRule = @import("define.zig").GrammarRule;
+pub const GrammarSym    = @import("define.zig").GrammarSym;
+pub const GrammarRule   = @import("define.zig").GrammarRule;
 pub const defineGrammar = @import("define.zig").defineGrammar;
+
+pub const printGrammar  = @import("print.zig").printGrammar;
 
 pub const PackedRef = @import("Sppf.zig").PackedRef;
 pub const TreeSelector = @import("Sppf.zig").TreeSelector;
@@ -94,4 +96,5 @@ comptime {
     _ = @import("ParseResult.zig");
     _ = @import("Sppf.zig");
     _ = @import("define.zig");
+    _ = @import("print.zig");
 }

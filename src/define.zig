@@ -94,6 +94,10 @@ pub fn defineGrammar(
     comptime start:     NT,
     comptime rule_defs: []const GrammarRule(Token, NT),
 ) Grammar(Token) {
+    // Large grammars with many token kinds require more comptime branches.
+    // 10 M accommodates full-featured grammars; the actual work is O(rules × tokens).
+    @setEvalBranchQuota(10_000_000);
+
     // ── Validation ────────────────────────────────────────────────────────
     comptime {
         if (@typeInfo(NT) != .@"enum")
