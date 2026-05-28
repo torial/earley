@@ -405,7 +405,7 @@ pub fn Sppf(comptime Token: type) type {
                 const item = self.chart.items.items[abs_idx];
                 const rule = self.grammar.rules[item.rule_idx];
 
-                var buf = std.ArrayListUnmanaged(TreeNode(Token)){};
+                var buf = std.ArrayListUnmanaged(TreeNode(Token)).empty;
                 errdefer {
                     for (buf.items) |*child| child.deinit(self.allocator);
                     buf.deinit(self.allocator);

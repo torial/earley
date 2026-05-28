@@ -172,13 +172,13 @@ pub const Chart = struct {
 
     pub fn init(allocator: Allocator) Self {
         return .{
-            .items               = .{},
-            .set_starts          = .{},
-            .link_pool           = .{},
-            .item_link_head      = .{},
+            .items               = .empty,
+            .set_starts          = .empty,
+            .link_pool           = .empty,
+            .item_link_head      = .empty,
             .current_hash        = .{},
-            .next_items          = .{},
-            .next_item_link_head = .{},
+            .next_items          = .empty,
+            .next_item_link_head = .empty,
             .next_hash           = .{},
             .allocator           = allocator,
         };

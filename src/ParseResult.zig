@@ -207,7 +207,7 @@ pub fn ParseResult(comptime Token: type) type {
             var seen = std.AutoHashMapUnmanaged(u31, void){};
             defer seen.deinit(allocator);
 
-            var out = std.ArrayListUnmanaged(Token){};
+            var out = std.ArrayListUnmanaged(Token).empty;
             errdefer out.deinit(allocator);
 
             for (chart.getSet(pos)) |item| {
